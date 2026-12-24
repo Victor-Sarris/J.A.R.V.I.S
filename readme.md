@@ -343,6 +343,20 @@ Há também um **controle deslizante de volume de saída**, e ele pertence ao di
 
 ### 📱 O dashboard do celular
 
+**Um canal só, com dois endereços.** O botão **Acesso Remoto** mostra um QR code e um código de 8 caracteres:
+
+| | Com Tailscale | Só no Wi-Fi |
+| --- | --- | --- |
+| Endereço | `https://<pc>.<rede>.ts.net` | `http://<ip>:8000` |
+| Chat, arquivos, mídia | ✓ | ✓ |
+| Microfone, notificações, instalar como app | ✓ | ✗ (o navegador exige HTTPS) |
+| Fora de casa | ✓ | ✗ |
+| Continua pareado se o JARVIS reiniciar | ✓ | ✗ |
+
+Para o primeiro: instale o [Tailscale](https://tailscale.com/download) no PC e no celular, com a mesma conta. O JARVIS publica o painel sozinho (`tailscale serve`), só para os seus aparelhos; se faltar ligar o HTTPS na conta, o painel Acesso Remoto mostra o link. No iPhone, as notificações só existem no app instalado: Compartilhar → Adicionar à Tela de Início.
+
+Para esquecer um celular perdido: "desconecta os celulares", ou o menu ☰ em outro aparelho pareado.
+
 **É HTTP puro na sua rede local, e isso é uma decisão em vez de um descuido.** Este lançamento tentou tornar o TLS obrigatório e foi um erro que vale a pena registrar: o certificado precisa ser autoassinado, porque nenhuma autoridade certificadora atestaria por `192.168.1.108`, e um telefone trata um certificado autoassinado como um ataque. O Chrome exibe uma tela de aviso de página inteira. Um leitor de QR Code que abre links em seu próprio navegador interno costuma mostrar uma página em branco e não oferece nenhum caminho para prosseguir, porque essas visualizações não têm o botão "Avançado" por design.
 
 Um painel que ninguém consegue acessar não é um produto mais seguro do que um que as pessoas conseguem. Portanto, o HTTPS é opcional (opt-in) — `"dashboard_https": true` em `config/api_keys.json`, e o certificado é gerado para você — e tudo o mais que realmente guarda a porta permaneceu:

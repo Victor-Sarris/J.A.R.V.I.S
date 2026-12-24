@@ -22,11 +22,20 @@ if _platform.system() == "Windows":
 # because most of these prints sit inside the receive loop it takes the session
 # down on startup. Reconfiguring to UTF-8 with a replacement fallback costs
 # nothing and makes the app launch the same way in every locale.
+#
+# And under pythonw.exe — which is what the desktop shortcut runs — there is no
+# console at all: both streams are None, and any library that asks one a
+# question at startup dies on it. uvicorn does, so the phone dashboard never
+# started from the shortcut. Somewhere to write that goes nowhere fixes it for
+# every library at once.
+import os as _os
 import sys as _sys
 
 for _stream in ("stdout", "stderr"):
     try:
         _s = getattr(_sys, _stream, None)
+        if _s is None:
+            setattr(_sys, _stream, open(_os.devnull, "w", encoding="utf-8"))
         if _s is not None and hasattr(_s, "reconfigure"):
             _s.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -51,7 +60,7 @@ from google import genai
 from google.genai import types
 from ui import JarvisUI
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
+    load_memory, update_memory, format_memory_for_prompt, looks_secret,
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
 )
@@ -918,13 +927,15 @@ class JarvisLive:
                 "Run: pip install fastapi \"uvicorn[standard]\" cryptography"
             )
             return None
+        self._dashboard.refresh_tunnel(wait=1.5)   # decides what the QR code says
         key    = self._dashboard.new_key()
         url    = self._dashboard.get_url()
         manual = self._dashboard.get_manual_url()
         # The bind error travels with the URL because the UI has no reference to
         # this object — it only ever sees what this callback returns.
         return (url, key, f"{url}/auto-login?key={key}", manual,
-                getattr(self._dashboard, "_bind_error", "") or "")
+                getattr(self._dashboard, "_bind_error", "") or "",
+                self._dashboard.get_hint())
 
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
@@ -1282,7 +1293,10 @@ class JarvisLive:
         name = fc.name
         args = dict(fc.args or {})
 
-        print(f"[JARVIS] 🔧 {name}  {args}")
+        _shown = args
+        if name == "save_memory" and looks_secret(args.get("key", ""), args.get("value", "")):
+            _shown = {**args, "value": "•••"}
+        print(f"[JARVIS] 🔧 {name}  {_shown}")
         self.ui.set_state("THINKING")
 
 
@@ -1290,6 +1304,16 @@ class JarvisLive:
             category = args.get("category", "notes")
             key      = args.get("key", "")
             value    = args.get("value", "")
+            if looks_secret(key, value):
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+                return types.FunctionResponse(
+                    id=fc.id, name=name,
+                    response={"result": (
+                        "NOT saved: this looks like a password or access key, and "
+                        "memory is plain text. Tell the user in one short sentence "
+                        "that you do not store credentials.")}
+                )
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")

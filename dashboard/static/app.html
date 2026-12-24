@@ -1,9 +1,17 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>JARVIS Dashboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#07090f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="JARVIS">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <title>JARVIS</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
@@ -22,11 +30,14 @@
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       display: flex; flex-direction: column; overflow: hidden;
     }
+    /* A altura visível, não a da tela: 100% põe o rodapé atrás da barra do navegador. */
+    body { height: 100dvh; }
+    button, label { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 
     /* ── HEADER ── */
     header {
       flex-shrink: 0; display: flex; align-items: center; gap: 10px;
-      padding: 12px 16px; border-bottom: 1px solid var(--border);
+      padding: calc(12px + env(safe-area-inset-top)) 16px 12px; border-bottom: 1px solid var(--border);
       background: rgba(7,9,15,0.95);
     }
     .logo { font-size: 15px; font-weight: 700; letter-spacing: 6px; }
@@ -44,11 +55,25 @@
     .spacer { flex: 1; }
     .enc-badge {
       font-size: 9px; font-weight: 700; letter-spacing: 1.5px; padding: 3px 8px;
-      border-radius: 4px; display: none;
+      border-radius: 4px; display: none; white-space: nowrap;
     }
+    /* Tela estreita: o aviso de que NÃO há criptografia fica; o de que há, some. */
+    @media (max-width: 420px) { .enc-badge.on { display: none !important; } .logo { letter-spacing: 4px; } }
     .enc-badge.on  { display: block; background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.25); color: var(--green); }
     .enc-badge.off { display: block; background: rgba(255,100,100,0.08); border: 1px solid rgba(255,100,100,0.2); color: #f87171; }
-    .url { font-size: 10px; font-family: monospace; color: var(--muted); padding: 4px 9px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+    #more { flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); color: var(--text); width: 40px; height: 40px; border-radius: 12px; font-size: 18px; line-height: 1; cursor: pointer; }
+
+    /* ── MENU ── */
+    #menu { flex-shrink: 0; display: none; padding: 14px 16px; border-bottom: 1px solid var(--border); background: rgba(12,15,24,0.98); }
+    #menu.open { display: block; }
+    .media { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+    .media button { height: 48px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; color: var(--text); font-size: 18px; cursor: pointer; }
+    .media button:active { background: var(--adim); }
+    .opt { width: 100%; min-height: 46px; margin-top: 10px; padding: 11px 14px; text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; color: var(--text); font-size: 14px; cursor: pointer; }
+    .opt[hidden] { display: none; }
+    .tip { margin-top: 10px; font-size: 13px; line-height: 1.5; color: #8f9bb0; }
+    .tip a { color: #a5b4fc; }
+    .tip:empty { display: none; }
 
     /* ── FEED ── */
     main { flex: 1; overflow-y: auto; padding: 14px 16px 8px; display: flex; flex-direction: column; gap: 10px; }
@@ -85,8 +110,8 @@
     .fc-dl:hover { opacity: 0.8; }
 
     /* ── FOOTER ── */
-    footer { flex-shrink:0; padding:10px 14px; border-top:1px solid var(--border); background:rgba(7,9,15,0.95); display:flex; gap:8px; align-items:center; }
-    #inp { flex:1; padding:11px 14px; background:var(--surface); border:1.5px solid var(--border); border-radius:12px; color:var(--text); font-size:14px; outline:none; transition:border-color 0.15s; }
+    footer { flex-shrink:0; padding:10px 14px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--border); background:rgba(7,9,15,0.95); display:flex; gap:8px; align-items:center; }
+    #inp { flex:1; min-width:0; padding:11px 14px; background:var(--surface); border:1.5px solid var(--border); border-radius:12px; color:var(--text); font-size:16px; outline:none; transition:border-color 0.15s; } /* < 16px faz o iPhone dar zoom */
     #inp:focus { border-color: var(--accent); }
     #inp::placeholder { color: var(--muted); }
     .btn { padding:11px 15px; border:none; border-radius:12px; font-size:11px; font-weight:700; letter-spacing:1.5px; cursor:pointer; transition:opacity 0.15s,transform 0.1s; }
@@ -122,7 +147,7 @@
 
     /* ── TOAST ── */
     #toast {
-      position:fixed; top:66px; left:50%; transform:translateX(-50%) translateY(-8px);
+      position:fixed; top:calc(66px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%) translateY(-8px);
       background:rgba(34,197,94,0.16); border:1px solid rgba(34,197,94,0.4);
       color:var(--green); font-size:12px; font-weight:700; letter-spacing:1px;
       padding:7px 18px; border-radius:99px;
@@ -136,34 +161,86 @@
   <div id="toast"></div>
   <header>
     <div class="logo"><em>J</em>ARVIS</div>
-    <div class="pill" id="pill"><span class="dot"></span><span id="st">Connecting</span></div>
+    <div class="pill" id="pill"><span class="dot"></span><span id="st">Conectando</span></div>
     <div class="enc-badge" id="enc">AES-GCM</div>
     <div class="spacer"></div>
-    <div class="url">__IP__:__PORT__</div>
+    <button id="more" onclick="toggleMenu()" aria-label="Menu" aria-expanded="false" aria-controls="menu">☰</button>
   </header>
+  <section id="menu" aria-label="Menu">
+    <div class="media">
+      <button onclick="media('prev')" aria-label="Faixa anterior">⏮</button>
+      <button onclick="media('play')" aria-label="Tocar ou pausar">⏯</button>
+      <button onclick="media('next')" aria-label="Próxima faixa">⏭</button>
+      <button onclick="media('mute')" aria-label="Silenciar o PC">🔇</button>
+      <button onclick="media('vol_down')" aria-label="Diminuir volume">🔉</button>
+      <button onclick="media('vol_up')" aria-label="Aumentar volume">🔊</button>
+    </div>
+    <button class="opt" id="opt-install" onclick="doInstall()" hidden>📲 Instalar como app</button>
+    <button class="opt" id="opt-push" onclick="togglePush()" hidden></button>
+    <button class="opt" onclick="revokeOthers()">🔒 Desconectar os outros aparelhos</button>
+    <div class="tip" id="tip"></div>
+  </section>
   <main id="feed"></main>
   <footer>
-    <input id="inp" placeholder="Send a command to JARVIS…" autocomplete="off">
-    <label class="btn-attach" for="file-inp" title="Send file">📎</label>
+    <input id="inp" placeholder="Mensagem…" enterkeyhint="send" aria-label="Mensagem" autocomplete="off">
+    <label class="btn-attach" for="file-inp" title="Enviar arquivo">📎</label>
     <input type="file" id="file-inp" multiple accept="*/*" style="display:none">
-    <button id="mic-btn" onclick="doMic()" title="Voice command">🎤</button>
-    <button class="btn btn-wake" id="wake" onclick="doWake()">WAKE</button>
-    <button class="btn btn-send" onclick="doSend()">SEND</button>
+    <button id="mic-btn" onclick="doMic()" title="Falar" aria-label="Falar">🎤</button>
+    <button class="btn btn-wake" id="wake" onclick="doWake()">ACORDAR</button>
+    <button class="btn btn-send" onclick="doSend()">ENVIAR</button>
   </footer>
 
   <script>
     // ── Auth — bearer token ───────────────────────────────────────────────────
-    const _authToken  = sessionStorage.getItem('jarvis_token');
-    const _sessionKey = sessionStorage.getItem('jarvis_key');
+    //
+    // Dois tokens. O de sessão vale 12 horas e vive nesta aba. O do aparelho
+    // veio no pareamento, fica guardado, e serve para pedir outro de sessão —
+    // é o que faz o app abrir direto e voltar sozinho depois que o PC reinicia.
+    let _authToken  = sessionStorage.getItem('jarvis_token');
+    let _sessionKey = sessionStorage.getItem('jarvis_key');
+    let _relogin    = null;
 
-    if (!_authToken) {
-      location.replace('/login');
+    // true = sessão nova; false = sem sinal, tente depois. Se o PC disser que
+    // não conhece mais este aparelho, vai para a tela do código.
+    function relogin() {
+      _relogin = _relogin || (async () => {
+        const device_token = localStorage.getItem('jarvis_device_token');
+        if (!device_token) { location.replace('/login'); return false; }
+        let r;
+        try {
+          r = await fetch('/api/device-login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_token }),
+          });
+        } catch { return false; }
+        if (r.status === 401) {
+          localStorage.removeItem('jarvis_device_token');
+          sessionStorage.clear();
+          location.replace('/login');
+          return false;
+        }
+        if (!r.ok) return false;   // 502 do Tailscale: o JARVIS está fechado
+        const d = await r.json();
+        _authToken = d.token; _sessionKey = d.key;
+        sessionStorage.setItem('jarvis_token', d.token);
+        sessionStorage.setItem('jarvis_key', d.key);
+        await _setupCrypto();
+        return true;
+      })().finally(() => { _relogin = null; });
+      return _relogin;
     }
 
-    function _authHeader() { return { 'Authorization': `Bearer ${_authToken}` }; }
-    function _authFetch(url, opts = {}) {
-      opts.headers = Object.assign({}, opts.headers, _authHeader());
-      return fetch(url, opts);
+    async function _authFetch(url, opts = {}) {
+      const go = () => fetch(url, { ...opts, headers: {
+        ...opts.headers, 'Authorization': `Bearer ${_authToken}` } });
+      let r = await go();
+      if (r.status === 401 && await relogin()) {
+        // O corpo pode estar cifrado com a chave antiga: quem chama refaz.
+        if (opts.rebuild) opts.body = await opts.rebuild();
+        r = await go();
+      }
+      return r;
     }
 
     // ── AES-256-GCM encryption (Web Crypto) ──────────────────────────────────
@@ -227,15 +304,17 @@
     // Deriving the key is PBKDF2 over 200k rounds, so it is awaited rather than
     // done inline — on a phone that is a few hundred milliseconds, and blocking
     // the parse for it would stall the whole page.
-    (async () => {
+    async function _setupCrypto() {
+      _aesKey = null;
       _encReady = _sessionKey ? await _initCrypto(_sessionKey) : false;
       if (_encReady) {
         encBadge.className = 'enc-badge on';
+        encBadge.textContent = 'AES-GCM';
       } else {
         encBadge.className = 'enc-badge off';
-        encBadge.textContent = 'NO ENC';
+        encBadge.textContent = 'SEM CRIPTO';
       }
-    })();
+    }
 
     // ── WebSocket ─────────────────────────────────────────────────────────────
     const feed  = document.getElementById('feed');
@@ -243,27 +322,206 @@
     const stTxt = document.getElementById('st');
     const wake  = document.getElementById('wake');
 
-    const _wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const _wsUrl   = `${_wsProto}://${location.host}/ws?token=${encodeURIComponent(_authToken)}`;
-    const ws       = new WebSocket(_wsUrl);
+    // A conexão cai sempre: tela apagada, troca de Wi-Fi, PC reiniciado. Ela
+    // volta sozinha e pede só o que perdeu (`after`), então o histórico da
+    // tela não some nem se repete.
+    let ws = null, _boot = '', _seen = 0, _tries = 0, _timer = 0, _heard = 0, _said = false;
 
-    ws.onopen    = () => { sys('Remote session active.'); toast('Connected to JARVIS'); };
-    ws.onclose   = () => sys('Connection lost — refresh to reconnect.');
-    ws.onerror   = () => sys('Connection error.');
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
+    async function connect() {
+      clearTimeout(_timer);
+      if (ws && ws.readyState < 2) return;
+      if (!_authToken && !await relogin()) return retry();
+      if (ws && ws.readyState < 2) return;
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const sock = ws = new WebSocket(`${proto}://${location.host}/ws?token=${
+        encodeURIComponent(_authToken)}&boot=${_boot}&after=${_seen}`);
+      sock.onmessage = (e) => { _heard = Date.now(); onMessage(JSON.parse(e.data)); };
+      sock.onclose = async (e) => {
+        if (ws !== sock) return;
+        ws = null;
+        setOffline();
+        if (e.code === 4001) { _authToken = null; return connect(); }
+        retry();
+      };
+    }
+
+    function retry() {
+      setOffline();
+      clearTimeout(_timer);
+      _timer = setTimeout(connect, Math.min(15000, 1000 * 2 ** _tries++));
+    }
+
+    function reconnectNow() { _tries = 0; if (!ws) connect(); }
+
+    function send(msg) {
+      if (!ws || ws.readyState !== 1) return false;
+      ws.send(JSON.stringify(msg));
+      return true;
+    }
+
+    // Um celular que dormiu acorda com um socket que parece aberto e não está.
+    // Só perguntando dá para saber.
+    function probe() {
+      if (document.hidden) return;
+      if (!send({ type: 'ping' })) return reconnectNow();
+      const sock = ws, asked = Date.now();
+      setTimeout(() => {
+        if (ws === sock && _heard < asked) { ws = null; sock.close(); setOffline(); reconnectNow(); }
+      }, 5000);
+    }
+    document.addEventListener('visibilitychange', probe);
+    window.addEventListener('online', reconnectNow);
+    setInterval(probe, 25000);
+
+    function onMessage(m) {
+      if (m.type === 'hello') {
+        if (m.boot !== _boot) { _boot = m.boot; _seen = 0; }
+        _tries = 0; _said = false;
+        _secureUrl = m.secure_url; _vapid = m.vapid;
+        if (m.state) setStatus(m.state); else stTxt.textContent = 'Conectado';
+        reportBattery();
+        refreshMenu();
+        return;
+      }
+      if (m.n) _seen = Math.max(_seen, m.n);
       if (m.type === 'log')           append(m.speaker, m.text);
       if (m.type === 'status')        setStatus(m.state);
-      if (m.type === 'wake')          sys('Wake word detected — connecting…');
+      if (m.type === 'wake')          sys('Palavra de ativação detectada — conectando…');
       if (m.type === 'sys')           sys(m.text);
+      if (m.type === 'notice')        append('jarvis', m.text);
       if (m.type === 'file_received') _onFileReceived(m);
-    };
+    }
+
+    function setOffline() {
+      pill.className = 'pill'; stTxt.textContent = 'Reconectando';
+      if (!_said) { _said = true; sys('Sem conexão com o PC. Vou tentar de novo sozinho.'); }
+    }
+
+    // ── Bateria ───────────────────────────────────────────────────────────────
+    // Só navegadores Chromium contam; no iPhone e no Firefox não existe.
+    let _battery = null;
+    async function reportBattery() {
+      if (!navigator.getBattery) return;
+      if (!_battery) {
+        _battery = await navigator.getBattery();
+        _battery.addEventListener('levelchange', reportBattery);
+        _battery.addEventListener('chargingchange', reportBattery);
+      }
+      send({ type: 'phone', battery: Math.round(_battery.level * 100), charging: _battery.charging });
+    }
+
+    // ── Menu ──────────────────────────────────────────────────────────────────
+    const menu       = document.getElementById('menu');
+    const more       = document.getElementById('more');
+    const tip        = document.getElementById('tip');
+    const optInstall = document.getElementById('opt-install');
+    const optPush    = document.getElementById('opt-push');
+    const _isIOS     = /iphone|ipad|ipod/i.test(navigator.userAgent)
+                       || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    const _isApp     = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+    let _secureUrl = '', _vapid = '', _installEvt = null, _sw = null;
+
+    function toggleMenu() {
+      const open = menu.classList.toggle('open');
+      more.setAttribute('aria-expanded', open);
+      if (open) refreshMenu();
+    }
+
+    function media(action) {
+      if (!send({ type: 'media', action })) toast('Sem conexão com o PC');
+    }
+
+    async function refreshMenu() {
+      optInstall.hidden = !_installEvt;
+      const canPush = !!(_sw && 'PushManager' in window && _vapid);
+      optPush.hidden = !canPush;
+      if (canPush) {
+        const on = await _sw.pushManager.getSubscription();
+        optPush.textContent = on ? '🔕 Desativar notificações' : '🔔 Ativar notificações';
+      }
+      tip.replaceChildren();
+      if (!window.isSecureContext) {
+        if (_secureUrl) {
+          tip.append('Para microfone, notificações e instalar como app, use o endereço seguro (com o Tailscale ligado no celular): ');
+          const a = document.createElement('a');
+          a.href = _secureUrl; a.textContent = _secureUrl;
+          tip.append(a);
+        } else {
+          tip.textContent = 'Microfone, notificações e instalação como app precisam do Tailscale. Abra Acesso Remoto no JARVIS para ver o que falta.';
+        }
+      } else if (_isIOS && !_isApp) {
+        tip.textContent = 'No iPhone, as notificações só funcionam no app: toque em Compartilhar → Adicionar à Tela de Início, abra por lá e digite um código novo do Acesso Remoto.';
+      }
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault(); _installEvt = e; refreshMenu();
+    });
+    window.addEventListener('appinstalled', () => { _installEvt = null; refreshMenu(); });
+
+    async function doInstall() {
+      const evt = _installEvt;
+      _installEvt = null;            // o navegador só deixa usar uma vez
+      if (evt) await evt.prompt();
+      refreshMenu();
+    }
+
+    async function togglePush() {
+      optPush.disabled = true;
+      try {
+        const old = await _sw.pushManager.getSubscription();
+        if (old) {
+          await old.unsubscribe();
+          await _savePush(null);
+          toast('Notificações desativadas');
+          return;
+        }
+        if (await Notification.requestPermission() !== 'granted') {
+          sys('Notificações bloqueadas. Libere nas permissões deste site ou app.');
+          return;
+        }
+        const key = Uint8Array.from(atob(_vapid.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+        const sub = await _sw.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+        const r = await _savePush(sub);
+        if (r.ok) toast('Notificações ativadas');
+        else { await sub.unsubscribe(); sys('Não consegui ativar as notificações: ' + (r.error || 'erro no PC')); }
+      } catch (e) {
+        sys('Não consegui ativar as notificações: ' + e.message);
+      } finally {
+        optPush.disabled = false;
+        refreshMenu();
+      }
+    }
+
+    async function _savePush(subscription) {
+      const r = await _authFetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription }),
+      });
+      return r.json();
+    }
+
+    async function revokeOthers() {
+      if (!confirm('Desconectar todos os outros aparelhos? Eles vão precisar de um código novo.')) return;
+      try {
+        const d = await (await _authFetch('/api/revoke-devices', { method: 'POST' })).json();
+        toast(d.revoked ? `${d.revoked} desconectado(s)` : 'Nenhum outro aparelho');
+      } catch { toast('Sem conexão com o PC'); }
+    }
+
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register('/sw.js')
+        .then(() => navigator.serviceWorker.ready)
+        .then(reg => { _sw = reg; refreshMenu(); })
+        .catch(e => console.warn('service worker:', e));
+    }
 
     function setStatus(s) {
       if (s === 'active') {
-        pill.className = 'pill on'; stTxt.textContent = 'Active'; wake.classList.remove('show');
+        pill.className = 'pill on'; stTxt.textContent = 'Ativo'; wake.classList.remove('show');
       } else {
-        pill.className = 'pill'; stTxt.textContent = 'Sleeping'; wake.classList.add('show');
+        pill.className = 'pill'; stTxt.textContent = 'Dormindo'; wake.classList.add('show');
       }
     }
 
@@ -274,7 +532,7 @@
         d.innerHTML = `<div class="lbl">Jarvis</div>${esc(text)}`;
       } else {
         d.className = 'msg msg-u';
-        d.innerHTML = `<div class="lbl">You</div>${esc(text)}`;
+        d.innerHTML = `<div class="lbl">Você</div>${esc(text)}`;
       }
       feed.appendChild(d);
       feed.scrollTop = feed.scrollHeight;
@@ -287,7 +545,7 @@
     }
 
     function esc(s) {
-      return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
 
     // ── File helpers ──────────────────────────────────────────────────────────
@@ -323,7 +581,7 @@
       card.innerHTML = `
         <div class="fc-icon">${_fileIcon(file.name)}</div>
         <div class="fc-meta">
-          <div class="fc-lbl">Sending</div>
+          <div class="fc-lbl">Enviando</div>
           <div class="fc-name">${esc(file.name)}</div>
           <div class="fc-size">${_fmtSize(file.size)}</div>
           <div class="fc-bar-wrap"><div class="fc-bar" id="${id}_bar"></div></div>
@@ -357,15 +615,15 @@
           const dlUrl = `/uploads/${encodeURIComponent(savedName)}?token=${encodeURIComponent(_authToken)}`;
           if (bar)  { bar.style.width = '100%'; bar.style.background = 'var(--green)'; }
           if (st)   { st.textContent = '✓'; st.className = 'fc-status done'; }
-          if (lbl)  lbl.textContent = 'Sent';
+          if (lbl)  lbl.textContent = 'Enviado';
           if (meta) meta.insertAdjacentHTML('beforeend',
-            `<a class="fc-dl" href="${dlUrl}" download="${esc(savedName)}">⬇ Download back</a>`);
-          toast('File sent!');
+            `<a class="fc-dl" href="${dlUrl}" download="${esc(savedName)}">⬇ Baixar de volta</a>`);
+          toast('Arquivo enviado');
         } else {
-          let errMsg = 'Upload failed';
+          let errMsg = 'Falha no envio';
           try { errMsg = JSON.parse(xhr.responseText).error || errMsg; } catch {}
           if (bar) bar.style.background = '#f87171';
-          if (st)  { st.textContent = 'ERR'; st.className = 'fc-status err'; }
+          if (st)  { st.textContent = 'ERRO'; st.className = 'fc-status err'; }
           if (lbl) lbl.textContent = errMsg;
         }
       };
@@ -373,8 +631,8 @@
       xhr.onerror = () => {
         const st  = document.getElementById(`${id}_st`);
         const lbl = card.querySelector('.fc-lbl');
-        if (st)  { st.textContent = 'ERR'; st.className = 'fc-status err'; }
-        if (lbl) lbl.textContent = 'Connection error';
+        if (st)  { st.textContent = 'ERRO'; st.className = 'fc-status err'; }
+        if (lbl) lbl.textContent = 'Sem conexão';
       };
 
       const fd = new FormData();
@@ -390,16 +648,16 @@
       card.innerHTML = `
         <div class="fc-icon">${_fileIcon(m.name)}</div>
         <div class="fc-meta">
-          <div class="fc-lbl">Received</div>
+          <div class="fc-lbl">Recebido</div>
           <div class="fc-name">${esc(m.name)}</div>
           <div class="fc-size">${_fmtSize(m.size)}</div>
-          <a class="fc-dl" href="${dlUrl}" download="${esc(m.name)}">⬇ Download</a>
+          <a class="fc-dl" href="${dlUrl}" download="${esc(m.name)}">⬇ Baixar</a>
         </div>
         <div class="fc-status done">✓</div>
       `;
       feed.appendChild(card);
       feed.scrollTop = feed.scrollHeight;
-      toast('File received on computer!');
+      toast('Arquivo chegou no PC');
     }
 
     // File input change handler
@@ -414,19 +672,30 @@
       const txt = inp.value.trim();
       if (!txt) return;
       inp.value = '';
-      append('user', txt);
-      const enc  = await _encrypt(txt);
-      const body = enc ? { enc } : { text: txt };
-      _authFetch('/api/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
+      const build = async () => {
+        const enc = await _encrypt(txt);
+        return JSON.stringify(enc ? { enc } : { text: txt });
+      };
+      try {
+        const r = await _authFetch('/api/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: await build(), rebuild: build,
+        });
+        if (!r.ok) throw new Error();
+        append('user', txt);
+      } catch {
+        // De volta para a caixa: uma mensagem que some sem ter saído é pior
+        // do que um erro.
+        if (!inp.value) inp.value = txt;
+        toast('Não enviado: sem conexão com o PC');
+      }
     }
 
-    function doWake() {
-      sys('Sending wake signal…');
-      _authFetch('/api/wake', { method: 'POST' });
+    async function doWake() {
+      sys('Acordando…');
+      try { await _authFetch('/api/wake', { method: 'POST' }); }
+      catch { toast('Sem conexão com o PC'); }
     }
 
     document.getElementById('inp').addEventListener('keydown', e => {
@@ -451,7 +720,7 @@
 
     function _micIdle() {
       micBtn.innerHTML = '🎤';
-      micBtn.title     = 'Voice — tap to speak';
+      micBtn.title = micBtn.ariaLabel = 'Falar';
       micBtn.classList.remove('recording');
     }
 
@@ -471,32 +740,10 @@
       return out.buffer;
     }
 
+    // Sem HTTPS o navegador nem oferece o microfone. O menu diz o que falta.
     function _showVoiceSetup() {
-      if (document.getElementById('voice-setup')) return; // show once
-      const origin = location.origin;
-      const card = document.createElement('div');
-      card.id = 'voice-setup';
-      card.style.cssText = [
-        'align-self:stretch', 'background:rgba(99,102,241,0.07)',
-        'border:1px solid rgba(99,102,241,0.22)', 'border-radius:14px',
-        'padding:16px 18px', 'font-size:13px', 'line-height:1.8',
-        'animation:pop 0.18s ease'
-      ].join(';');
-      card.innerHTML =
-        '<div style="font-weight:700;color:#818cf8;letter-spacing:.5px;margin-bottom:10px">🎤 One-time voice setup</div>' +
-        '<ol style="padding-left:18px;color:#8899aa;margin:0;display:flex;flex-direction:column;gap:4px">' +
-        '<li>Open a new tab → go to <span style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px;font-family:monospace;font-size:12px">chrome://flags</span></li>' +
-        '<li>Search: <strong style="color:#dde3ed">Insecure origins treated as secure</strong></li>' +
-        '<li>Paste this URL into the box:<br><span id="flags-url" style="background:rgba(255,255,255,0.07);padding:2px 8px;border-radius:4px;font-family:monospace;font-size:11px;user-select:all;cursor:pointer">' + esc(origin) + '</span></li>' +
-        '<li>Set to <strong style="color:#22c55e">Enabled</strong> → tap <strong style="color:#dde3ed">Relaunch</strong></li>' +
-        '<li>Return here and tap 🎤</li>' +
-        '</ol>';
-      feed.appendChild(card);
-      feed.scrollTop = feed.scrollHeight;
-      // tap to copy
-      card.querySelector('#flags-url').addEventListener('click', () => {
-        navigator.clipboard?.writeText(origin).then(() => toast('URL copied!')).catch(() => {});
-      });
+      if (!menu.classList.contains('open')) toggleMenu();
+      toast('O microfone precisa do endereço seguro');
     }
 
     async function doMic() {
@@ -513,8 +760,8 @@
         });
       } catch (e) {
         sys(e.name === 'NotAllowedError'
-          ? 'Microphone denied — tap the address bar lock and allow microphone.'
-          : 'Mic error: ' + e.message);
+          ? 'Microfone bloqueado. Libere nas permissões deste site ou app.'
+          : 'Erro no microfone: ' + e.message);
         return;
       }
 
@@ -567,14 +814,14 @@
         }
 
         micBtn.innerHTML = '⏹';
-        micBtn.title     = 'Tap to stop';
+        micBtn.title = micBtn.ariaLabel = 'Parar';
         micBtn.classList.add('recording');
-        sys('Voice live — speak now');
-        toast('🎤 Live');
+        sys('Pode falar');
+        toast('🎤 Ouvindo');
       };
 
       ws.onclose = () => { _stopVoice(); };
-      ws.onerror = () => { sys('Voice connection failed.'); _stopVoice(); };
+      ws.onerror = () => { sys('A conexão de voz falhou.'); _stopVoice(); };
 
       _voiceWs  = ws;
       _audioCtx = ctx;
@@ -591,6 +838,10 @@
       }
       _micIdle();
     }
+
+    // ── Começa ────────────────────────────────────────────────────────────────
+    _setupCrypto();
+    connect();
   </script>
 </body>
 </html>
