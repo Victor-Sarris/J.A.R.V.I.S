@@ -4530,7 +4530,7 @@ class RemoteKeyOverlay(QWidget):
 
     closed = pyqtSignal()
 
-    _OW, _OH = 400, 465
+    _OW, _OH = 400, 520
 
     def __init__(
         self,
@@ -4541,6 +4541,7 @@ class RemoteKeyOverlay(QWidget):
         expiry_secs: int = 600,
         parent=None,
         bind_error: str = "",
+        hint: str = "",
     ):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -4642,6 +4643,15 @@ class RemoteKeyOverlay(QWidget):
             )
             lay.addWidget(warn)
 
+        # Não é um defeito: o painel funciona sem isto, só que no Wi-Fi e sem
+        # microfone. Selecionável porque às vezes traz um link para abrir.
+        self._hint_lbl = _lbl(hint, 8, color="#f4b942")
+        self._hint_lbl.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._hint_lbl.setVisible(bool(hint))
+        lay.addWidget(self._hint_lbl)
+
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
@@ -4660,6 +4670,7 @@ class RemoteKeyOverlay(QWidget):
         self._url_lbl.setFont(QFont("Courier New", 8))
         self._url_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
         self._url_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._url_lbl.setWordWrap(True)
         self._url_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -4801,6 +4812,9 @@ class RemoteKeyOverlay(QWidget):
                 manual = result[3] if len(result) >= 4 else url
                 self._manual_url = manual or url
                 self._url_lbl.setText(self._manual_url)
+                hint = result[5] if len(result) >= 6 else ""
+                self._hint_lbl.setText(hint)
+                self._hint_lbl.setVisible(bool(hint))
                 self._key_lbl.setText(key)
                 self._auto_login_url = auto
                 self._update_qr(auto or url)
@@ -6997,6 +7011,7 @@ class MainWindow(QMainWindow):
         auto = result[2] if len(result) >= 3 else ""
         manual = result[3] if len(result) >= 4 else url
         berr = result[4] if len(result) >= 5 else ""
+        hint = result[5] if len(result) >= 6 else ""
         if self._remote_overlay:
             self._remote_overlay._do_close()
         cw = self.centralWidget()
@@ -7009,6 +7024,7 @@ class MainWindow(QMainWindow):
             expiry_secs=600,
             parent=cw,
             bind_error=berr,
+            hint=hint,
         )
         ov.set_new_key_callback(self.on_remote_clicked)
         ov.setGeometry(
@@ -7020,7 +7036,7 @@ class MainWindow(QMainWindow):
         ov.closed.connect(lambda: setattr(self, "_remote_overlay", None))
         ov.show()
         self._remote_overlay = ov
-        self._log.append_log(f"SYS: Remote key generated — manual: {manual or url}")
+        self._log.append_log(f"SYS: Remote key generated — {url}")
 
     # ── Auto-start ──────────────────────────────────────────────────────────────
 

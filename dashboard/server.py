@@ -1,10 +1,14 @@
 """
 dashboard/server.py — JARVIS Local HTTP Dashboard
 
-HTTPS on port 8000 with a self-signed certificate generated on first run, plus
-a second layer inside it: commands are encrypted with AES-256-GCM under a key
-derived from the pairing code with PBKDF2. Both layers are required — the
-server refuses to start without TLS rather than quietly serving in clear.
+The one channel between JARVIS and a phone: chat, voice, files, media keys,
+battery and notifications. Two ways in, both to this same server:
+
+  * https://<pc>.<rede>.ts.net   through Tailscale (dashboard/tailscale.py).
+    A certificate phones accept, so the microphone, notifications and
+    installing as an app all work, at home or away.
+  * http://<ip>:8000             on the local network, with nothing installed.
+    No microphone and no notifications: browsers refuse both without HTTPS.
 
 Install deps:  pip install fastapi "uvicorn[standard]" cryptography
 """
@@ -19,6 +23,9 @@ import string
 import threading
 import time
 from pathlib import Path
+
+from dashboard import tailscale
+from dashboard.phones import PhoneBook, device_name
 
 _DEPS_OK = False
 try:
@@ -53,6 +60,24 @@ STATIC_DIR  = Path(__file__).parent / "static"
 PORT        = 8000      # HTTP, redirects to SECURE_PORT
 SECURE_PORT = 8001      # HTTPS, the dashboard itself
 MAX_UPLOAD_MB = 500
+
+# The media keys a phone may press. A closed list: the phone names one of these,
+# never a key.
+_MEDIA_KEYS = {
+    "play":     "playpause",
+    "next":     "nexttrack",
+    "prev":     "prevtrack",
+    "vol_up":   "volumeup",
+    "vol_down": "volumedown",
+    "mute":     "volumemute",
+}
+
+_active: "DashboardServer | None" = None
+
+
+def active() -> "DashboardServer | None":
+    """The running dashboard, for plugins that talk to the phone."""
+    return _active
 
 
 def _make_uploads_dir() -> Path:
@@ -298,7 +323,7 @@ def _ensure_network_access(*ports: int) -> None:
         # Remove the blocks FIRST. Adding an allow rule beside a block rule
         # changes nothing at all — Windows resolves the conflict in the block's
         # favour — so this is the line that actually fixes the connection.
-        for rule_name in blocked:
+        for rule_name in sorted({name for name, _program in blocked}):
             bat_lines.append(
                 f'netsh advfirewall firewall delete rule '
                 f'name="{rule_name}" dir=in'
@@ -617,6 +642,14 @@ def _read(name: str) -> str:
     return (STATIC_DIR / name).read_text(encoding="utf-8")
 
 
+def _clean_battery(data: dict) -> dict:
+    """Only what is expected, as the type expected: the model reads this."""
+    level = data.get("battery")
+    ok = isinstance(level, (int, float)) and not isinstance(level, bool) and 0 <= level <= 100
+    return {"battery": int(level) if ok else None,
+            "charging": data.get("charging") is True if ok else None}
+
+
 # ── DashboardServer ───────────────────────────────────────────────────────────
 
 # How long an auth token stays valid, and how many failed logins an address
@@ -669,20 +702,34 @@ class _Throttle:
 class DashboardServer:
 
     def __init__(self):
+        global _active
+        _active = self
         self._ip                          = _local_ip()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        # Changes on every launch, so a page can tell "I missed a few messages"
+        # from "this is a different run and my numbering means nothing".
+        self._boot                        = secrets.token_hex(4)
+        self._seq                         = 0
+        self._state                       = ""   # last "active" / "sleeping"
+        self._phones = PhoneBook(BASE_DIR / "config" / "phone_devices.json")
+        self._token_device: dict[str, str] = {}   # auth_token → phone id
+        self._phone_status: dict[str, dict] = {}  # phone id → battery
+        # https address on the private network, or why there is none yet
+        self._secure_url                  = ""
+        self._secure_hint                 = ""
+        self._tunnel: threading.Thread | None = None
         # token -> issued-at. A set had no way to expire anything; this does,
         # and `_auth` sweeps as it reads so nothing has to run a timer.
         self._tokens: dict[str, float]    = {}
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
         self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
-        self._clients: set[WebSocket]     = set()
+        self._clients: dict[WebSocket, str] = {}  # socket → its auth token
         self._history: list[dict]         = []
         self._command_queue               = asyncio.Queue()
         self._wake_callback               = None
         self._connect_callback            = None
         self._pending_keys: dict[str, float] = {}
         self._throttle                    = _Throttle()
-        self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
         self._uploads_dir                 = UPLOADS_DIR
         # Set by serve() when the port could not be taken, so the UI can say
@@ -742,6 +789,8 @@ class DashboardServer:
     def get_url(self) -> str:
         """The full URL the QR code carries — always with its scheme, so a
         scanner never has to guess."""
+        if self._secure_url:
+            return self._secure_url
         if self._ssl_enabled():
             return f"https://{self._ip}:{SECURE_PORT}"
         return f"http://{self._ip}:{PORT}"
@@ -754,7 +803,36 @@ class DashboardServer:
         looks exactly like the server being switched off. The redirector speaks
         HTTP, so it answers, and sends the browser on to the secure page.
         """
-        return f"{self._ip}:{PORT}"
+        local = f"{self._ip}:{PORT}"
+        if self._secure_url:
+            return f"{self._secure_url}\nsem Tailscale, no mesmo Wi-Fi: {local}"
+        return local
+
+    def get_hint(self) -> str:
+        """What is missing for the secure address, for the pairing panel."""
+        return "" if self._secure_url else self._secure_hint
+
+    def refresh_tunnel(self, wait: float = 0) -> None:
+        """Ask Tailscale for the address again, off-thread.
+
+        Runs at startup and whenever the pairing panel opens, so installing it
+        while JARVIS is up needs no restart. The panel waits a moment for the
+        answer, because the QR code it draws depends on it — but only a moment:
+        that is the Qt thread."""
+        if self._tunnel is None or not self._tunnel.is_alive():
+            def _look():
+                tls = self._ssl_enabled()
+                try:
+                    url, hint = tailscale.ensure(SECURE_PORT if tls else PORT, tls)
+                except Exception as e:
+                    url, hint = "", f"O Tailscale não respondeu ({type(e).__name__})."
+                self._secure_url, self._secure_hint = url, hint
+                print(f"[Dashboard] {url or hint}")
+
+            self._tunnel = threading.Thread(target=_look, daemon=True, name="tailscale")
+            self._tunnel.start()
+        if wait:
+            self._tunnel.join(wait)
 
     def _aes_key(self, session_key: str) -> bytes:
         if session_key not in self._aes_cache:
@@ -781,21 +859,123 @@ class DashboardServer:
     # ── broadcast ────────────────────────────────────────────────────────
 
     async def broadcast(self, msg: dict) -> None:
+        self._seq += 1
+        msg = {**msg, "n": self._seq}
+        if msg.get("type") == "status":
+            self._state = msg.get("state", "")
         self._history.append(msg)
         if len(self._history) > 300:
             self._history = self._history[-300:]
-        dead: set[WebSocket] = set()
         for ws in list(self._clients):
             try:
                 await ws.send_json(msg)
             except Exception:
-                dead.add(ws)
-        self._clients -= dead
+                self._clients.pop(ws, None)
+
+    # ── for plugins (called from worker threads) ─────────────────────────
+
+    def phones(self) -> list[dict]:
+        """Every paired phone: name, whether its page is open, battery."""
+        online = {self._token_device.get(t) for t in list(self._clients.values())}
+        return [
+            {"name": name, "online": device in online,
+             **self._phone_status.get(device, {"battery": None, "charging": None})}
+            for device, name in self._phones.names().items()
+        ]
+
+    def notify(self, body: str, title: str = "JARVIS") -> dict:
+        """Send a notification. -> {"pushed", "open_pages", "errors"}"""
+        pages = len(self._clients)
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(
+                self.broadcast({"type": "notice", "text": body}), self._loop)
+        pushed, errors = self._phones.push(title, body, self._contact())
+        return {"pushed": pushed, "open_pages": pages, "errors": errors}
+
+    def disconnect_phones(self) -> int:
+        """Forget every phone and close whatever they have open."""
+        if self._loop is None:
+            return self._phones.remove_all()
+        return asyncio.run_coroutine_threadsafe(
+            self._revoke(None), self._loop).result(10)
+
+    def _contact(self) -> str:
+        # Push services want an address for whoever is sending. Apple refuses a
+        # made-up local one, so it is the page's own https address.
+        return self._secure_url or "mailto:jarvis@example.com"
+
+    async def _revoke(self, mine: str | None) -> int:
+        """Drop every phone but the one holding token `mine`."""
+        count = self._phones.remove_all(but=self._token_device.get(mine or ""))
+        for tok in [t for t in self._tokens if t != mine]:
+            self._drop_token(tok)
+        for ws, tok in list(self._clients.items()):
+            if tok != mine:
+                self._clients.pop(ws, None)
+                try:
+                    await ws.close(code=4001)
+                except Exception:
+                    pass
+        return count
+
+    def _drop_token(self, tok: str) -> None:
+        self._tokens.pop(tok, None)
+        self._token_device.pop(tok, None)
+        key = self._token_keys.pop(tok, None)
+        if key not in self._token_keys.values():
+            self._aes_cache.pop(key, None)
+
+    def _open_session(self, session_key: str, device: str) -> str:
+        """A fresh auth token for a phone that has just proved who it is."""
+        now = time.time()
+        for old in [t for t, at in self._tokens.items() if now - at > _TOKEN_TTL_SECONDS]:
+            self._drop_token(old)
+        tok = secrets.token_urlsafe(32)
+        self._tokens[tok] = now
+        self._token_keys[tok] = session_key
+        self._token_device[tok] = device
+        return tok
+
+    def _press_media(self, action: str) -> str:
+        """'' on success, or the reason. Blocking — call it in a thread."""
+        try:
+            import pyautogui
+            pyautogui.press(_MEDIA_KEYS[action])
+            return ""
+        except Exception as e:
+            return f"O PC não aceitou o comando de mídia ({type(e).__name__})."
 
     # ── FastAPI app ───────────────────────────────────────────────────────
 
     def _build_app(self) -> "FastAPI":
         app = FastAPI(docs_url=None, redoc_url=None)
+
+        @app.middleware("http")
+        async def _guard(request: Request, call_next):
+            # Funnel is Tailscale's "open this to the whole internet". Nothing
+            # here turns it on; if somebody did by hand, this page is not for
+            # the people it lets in.
+            if request.headers.get("tailscale-funnel-request"):
+                return JSONResponse({"error": "Not available"}, status_code=403)
+            return await call_next(request)
+
+        def _secure(req: Request) -> bool:
+            """Did the phone arrive over HTTPS? uvicorn takes the scheme from
+            X-Forwarded-Proto only when the sender is this machine, which is
+            where Tailscale forwards from — nobody on the LAN can claim it."""
+            return req.url.scheme == "https"
+
+        def _pair(req: Request, session_key: str) -> tuple[str, str]:
+            """(auth token, device token) for a phone that used a valid key."""
+            dev_tok, device = self._phones.add(
+                device_name(req.headers.get("user-agent", "")), keep=_secure(req))
+            tok = self._open_session(session_key, device)
+            self._aes_key(session_key)               # pre-derive & cache
+            if self._connect_callback:
+                self._connect_callback()
+            asyncio.create_task(self.broadcast(
+                {"type": "sys", "text": "Celular conectado."}))
+            return tok, dev_tok
 
         def _valid(tok: str) -> bool:
             """Is this token live? Expired ones are dropped as they are found,
@@ -806,8 +986,7 @@ class DashboardServer:
             if issued is None:
                 return False
             if time.time() - issued > _TOKEN_TTL_SECONDS:
-                self._tokens.pop(tok, None)
-                self._token_keys.pop(tok, None)
+                self._drop_token(tok)
                 return False
             return True
 
@@ -828,10 +1007,27 @@ class DashboardServer:
             # Auth is handled client-side via sessionStorage bearer token.
             # Server-side header auth can't work here because browser navigations
             # don't send custom headers (location.href doesn't carry Authorization).
-            html = (self._app_html
-                    .replace("__IP__", self._ip)
-                    .replace("__PORT__", str(PORT)))
-            return HTMLResponse(html)
+            return HTMLResponse(self._app_html, headers={"Cache-Control": "no-cache"})
+
+        # ── Installable app ──────────────────────────────────────────────────
+        # Public on purpose: the browser asks for these before anyone logs in,
+        # and there is nothing in them but a name and an icon.
+
+        def _static(name: str, media_type: str):
+            async def _serve():
+                return FileResponse(STATIC_DIR / name, media_type=media_type,
+                                    headers={"Cache-Control": "no-cache"})
+            return _serve
+
+        for _name, _type in (
+            ("manifest.webmanifest", "application/manifest+json"),
+            ("sw.js",                "text/javascript"),
+            ("icon-192.png",         "image/png"),
+            ("icon-512.png",         "image/png"),
+            ("icon-maskable.png",    "image/png"),
+            ("apple-touch-icon.png", "image/png"),
+        ):
+            app.get(f"/{_name}")(_static(_name, _type))
 
         @app.post("/login")
         async def login(req: Request):
@@ -843,8 +1039,8 @@ class DashboardServer:
                 # guessing is not working.
                 return JSONResponse(
                     {"ok": False,
-                     "error": f"Too many attempts. Try again in "
-                              f"{int(wait) + 1} seconds."},
+                     "error": f"Muitas tentativas. Espere "
+                              f"{int(wait) + 1} segundos."},
                     status_code=429,
                 )
             body    = await req.json()
@@ -853,50 +1049,37 @@ class DashboardServer:
             if entered in self._pending_keys and self._pending_keys[entered] > now:
                 self._throttle.clear(who)
                 del self._pending_keys[entered]          # one-time use
-                tok = secrets.token_urlsafe(32)
-                self._tokens[tok] = time.time()
-                self._token_keys[tok] = entered
-                self._aes_key(entered)                   # pre-derive & cache
-                if self._connect_callback:
-                    self._connect_callback()
-                asyncio.create_task(self.broadcast(
-                    {"type": "sys", "text": "Remote connection established."}
-                ))
+                tok, dev_tok = _pair(req, entered)
                 # Bearer token in response body — no cookies needed (works on any browser/HTTP)
-                return JSONResponse({"ok": True, "token": tok})
+                return JSONResponse({"ok": True, "token": tok, "device_token": dev_tok})
             self._throttle.record_failure(who)
-            return JSONResponse({"ok": False, "error": "Invalid or expired key"},
+            return JSONResponse({"ok": False, "error": "Código errado ou vencido"},
                                 status_code=401)
 
         @app.get("/auto-login")
-        async def auto_login(key: str = ""):
+        async def auto_login(req: Request, key: str = ""):
             """QR code target — validates one-time key, creates session, redirects phone."""
-            now = time.time()
-            if not key or key not in self._pending_keys or self._pending_keys[key] <= now:
+            now  = time.time()
+            who  = _who(req)
+            good = (self._throttle.blocked_for(who) <= 0
+                    and self._pending_keys.get(key, 0) > now)
+            if not good:
+                # The same count as /login: a guess is a guess whichever door
+                # it is tried at.
+                self._throttle.record_failure(who)
                 return HTMLResponse("""<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
+<html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
 <style>
   body{background:#07090f;color:#dde3ed;font-family:sans-serif;
        display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}
   h2{color:#f87171;margin-bottom:12px}p{color:#5e6a7e;font-size:14px}
 </style></head>
-<body><div><h2>Link Expired</h2>
-<p>Press <strong style="color:#dde3ed">Remote Control</strong> in JARVIS to get a new QR code.</p>
+<body><div><h2>Link vencido</h2>
+<p>Abra <strong style="color:#dde3ed">Acesso Remoto</strong> no JARVIS para gerar outro QR code.</p>
 </div></body></html>""")
 
             del self._pending_keys[key]
-            tok     = secrets.token_urlsafe(32)
-            dev_tok = secrets.token_urlsafe(32)
-            self._tokens[tok] = time.time()
-            self._token_keys[tok] = key
-            self._aes_key(key)
-            self._device_sessions[dev_tok] = {"session_key": key}
-
-            if self._connect_callback:
-                self._connect_callback()
-            asyncio.create_task(self.broadcast(
-                {"type": "sys", "text": "Remote connection established via QR code."}
-            ))
+            tok, dev_tok = _pair(req, key)
 
             return HTMLResponse(f"""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
@@ -912,7 +1095,7 @@ class DashboardServer:
   localStorage.setItem('jarvis_device_token','{dev_tok}');
   setTimeout(function(){{location.replace('/')}},400);
 </script>
-<p>Connecting to JARVIS…</p>
+<p>Conectando ao JARVIS…</p>
 </body></html>""")
 
         @app.post("/api/device-login")
@@ -923,18 +1106,15 @@ class DashboardServer:
             except Exception:
                 return JSONResponse({"ok": False}, status_code=400)
             dev_tok = (body.get("device_token") or "").strip()
-            if not dev_tok or dev_tok not in self._device_sessions:
+            device = self._phones.check(dev_tok) if dev_tok else None
+            if device is None:
                 return JSONResponse({"ok": False}, status_code=401)
-            session_key = self._device_sessions[dev_tok]["session_key"]
-            tok = secrets.token_urlsafe(32)
-            self._tokens[tok] = time.time()
-            self._token_keys[tok] = session_key
-            self._aes_key(session_key)
-            if self._connect_callback:
-                self._connect_callback()
-            asyncio.create_task(self.broadcast(
-                {"type": "sys", "text": "Known device reconnected automatically."}
-            ))
+            # A new key each time, so nothing that decrypts traffic is ever
+            # written to disk. No "connected" callback: a phone reopening the
+            # app is not a pairing, and it would tick off a QR code that
+            # somebody else is about to scan.
+            session_key = secrets.token_urlsafe(24)
+            tok = self._open_session(session_key, device)
             return JSONResponse({"ok": True, "token": tok, "key": session_key})
 
         @app.post("/api/revoke-devices")
@@ -952,14 +1132,8 @@ class DashboardServer:
             # The caller's own token is kept, or pressing the button would log
             # out the person who pressed it.
             mine  = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
-            count = len(self._device_sessions)
-            live  = len(self._tokens) - (1 if mine in self._tokens else 0)
-            self._device_sessions.clear()
-            keep = self._tokens.get(mine)
-            self._tokens.clear()
-            self._token_keys = {k: v for k, v in self._token_keys.items() if k == mine}
-            if keep is not None:
-                self._tokens[mine] = keep
+            live  = len(self._tokens) - 1
+            count = await self._revoke(mine)
             return JSONResponse({"ok": True, "revoked": count, "sessions_ended": live})
 
         @app.post("/api/command")
@@ -981,6 +1155,26 @@ class DashboardServer:
                     self._wake_callback()
             return JSONResponse({"ok": True})
 
+        @app.post("/api/push")
+        async def push_ep(req: Request):
+            """Turn notifications on (`subscription`) or off (null) for this phone."""
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                sub = (await req.json()).get("subscription")
+            except Exception:
+                return JSONResponse({"error": "Bad request"}, status_code=400)
+            tok    = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            device = self._token_device.get(tok, "")
+            if not self._phones.subscribe(device, sub):
+                return JSONResponse({"error": "Subscription refused"}, status_code=400)
+            if sub is None:
+                return JSONResponse({"ok": True})
+            sent, errors = await asyncio.to_thread(
+                self._phones.push, "JARVIS", "Notificações ativadas neste aparelho.",
+                self._contact(), device)
+            return JSONResponse({"ok": sent > 0, "error": ", ".join(errors)})
+
         @app.post("/api/wake")
         async def wake_ep(req: Request):
             if not _auth(req):
@@ -994,12 +1188,12 @@ class DashboardServer:
         @app.websocket("/ws/phone-audio")
         async def phone_audio_ws(websocket: WebSocket, token: str = ""):
             tok = token.strip()
+            await websocket.accept()
             if not _valid(tok):
                 await websocket.close(code=4001)
                 return
-            await websocket.accept()
             asyncio.create_task(self.broadcast(
-                {"type": "sys", "text": "Phone microphone live."}
+                {"type": "sys", "text": "Microfone do celular ligado."}
             ))
             try:
                 while True:
@@ -1014,7 +1208,7 @@ class DashboardServer:
                 pass
             finally:
                 asyncio.create_task(self.broadcast(
-                    {"type": "sys", "text": "Phone microphone stopped."}
+                    {"type": "sys", "text": "Microfone do celular desligado."}
                 ))
 
         # ── File sharing ──────────────────────────────────────────────────────
@@ -1106,32 +1300,64 @@ class DashboardServer:
             return FileResponse(str(path), filename=safe)
 
         @app.websocket("/ws")
-        async def ws_ep(websocket: WebSocket, token: str = ""):
+        async def ws_ep(websocket: WebSocket, token: str = "",
+                        boot: str = "", after: int = 0):
             tok = token.strip()
+            # Accepted BEFORE it is refused. Closing an unaccepted socket is an
+            # HTTP 403, which a page sees as "connection failed" (1006), exactly
+            # like no signal — so it could not tell "log in again" from "wait".
+            await websocket.accept()
             if not _valid(tok):
                 await websocket.close(code=4001)
                 return
-            await websocket.accept()
-            self._clients.add(websocket)
-            for entry in self._history[-50:]:
-                try:
-                    await websocket.send_json(entry)
-                except Exception:
-                    break
+            device = self._token_device.get(tok, "")
+            # A page that lost signal asks only for what it missed.
+            if boot != self._boot:
+                after = self._seq - 50
+            try:
+                await websocket.send_json({
+                    "type":       "hello",
+                    "boot":       self._boot,
+                    "state":      self._state,
+                    "secure_url": self._secure_url,
+                    "vapid":      self._phones.public_key(),
+                })
+                # Until there is nothing left, because more can arrive while
+                # these are being sent.
+                while missed := [m for m in self._history if m["n"] > after]:
+                    for entry in missed:
+                        await websocket.send_json(entry)
+                    after = missed[-1]["n"]
+            except Exception:
+                return
+            self._clients[websocket] = tok
             try:
                 while True:
-                    data = await websocket.receive_json()
-                    if data.get("type") == "command":
+                    try:
+                        data = await websocket.receive_json()
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("type") == "ping":
+                        await websocket.send_json({"type": "pong"})
+                    elif data.get("type") == "phone":
+                        self._phone_status[device] = _clean_battery(data)
+                    elif data.get("type") == "media" and data.get("action") in _MEDIA_KEYS:
+                        why = await asyncio.to_thread(self._press_media, data["action"])
+                        if why:
+                            await websocket.send_json({"type": "sys", "text": why})
+                    elif data.get("type") == "command":
                         enc = data.get("enc", "")
                         t   = self._decrypt(tok, enc) if enc else (data.get("text") or "").strip()
                         if t:
                             await self._command_queue.put(t)
                             if self._wake_callback:
                                 self._wake_callback()
-            except WebSocketDisconnect:
-                pass
+            except (WebSocketDisconnect, RuntimeError):
+                pass                       # RuntimeError: closed from this side
             finally:
-                self._clients.discard(websocket)
+                self._clients.pop(websocket, None)
 
         return app
 
@@ -1168,16 +1394,32 @@ class DashboardServer:
                 status_code=307)
 
         cfg = uvicorn.Config(bounce, host="0.0.0.0", port=PORT,
-                             log_level="warning")
+                             log_level="warning", use_colors=False)
         print(f"[Dashboard] Type by hand:  {self._ip}:{PORT}  "
               f"(sends you to the secure page)")
         await uvicorn.Server(cfg).serve()
 
     async def serve(self) -> None:
+        """Run the dashboard, and if it cannot run, say so where people look.
+
+        This is a background task: an exception here goes nowhere, and the
+        pairing panel went on drawing a QR code for a server that had died at
+        startup. `_bind_error` is what that panel shows."""
+        try:
+            await self._serve()
+        except (Exception, SystemExit) as e:   # uvicorn exits when it can't start
+            self._bind_error = (f"O painel do celular não está no ar "
+                                f"({type(e).__name__}: {str(e)[:120]}). "
+                                f"Reinicie o JARVIS.")
+            print(f"[Dashboard] {self._bind_error}")
+
+    async def _serve(self) -> None:
         if not _DEPS_OK:
             print("[Dashboard] fastapi/uvicorn not installed — dashboard disabled.")
             print("[Dashboard] Run:  pip install fastapi 'uvicorn[standard]' cryptography")
             return
+
+        self._loop = asyncio.get_running_loop()
 
         # Firewall setup runs in a thread — uvicorn starts immediately,
         # no waiting for UAC dialogs or subprocess timeouts.
@@ -1225,6 +1467,7 @@ class DashboardServer:
         cfg = uvicorn.Config(
             self.app, host="0.0.0.0",
             port=SECURE_PORT if use_ssl else PORT, log_level="warning",
+            use_colors=False,   # None makes it ask sys.stdout, which may be None
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
                if use_ssl else {}),
         )
@@ -1239,11 +1482,18 @@ class DashboardServer:
         # act on.
         #
         # Asking first costs a millisecond and turns that into a sentence.
+        import os as _os
         import socket as _socket
         # No SO_REUSEADDR. On Windows that option lets a second socket bind a
         # port another socket already holds — which is exactly the condition
         # being tested for, so setting it made the probe always succeed.
         _probe = _socket.socket()
+        if _os.name != "nt":
+            # Elsewhere the option means something else: only that connections
+            # from the previous run, still winding down, do not count as "in
+            # use". Without it, restarting JARVIS left the phone locked out for
+            # a minute.
+            _probe.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
         try:
             _probe.bind(("0.0.0.0", SECURE_PORT if use_ssl else PORT))
         except OSError as exc:
@@ -1259,4 +1509,5 @@ class DashboardServer:
 
         print(f"[Dashboard] {self.get_url()}")
         print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
+        self.refresh_tunnel()
         await uvicorn.Server(cfg).serve()

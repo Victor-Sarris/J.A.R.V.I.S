@@ -22,6 +22,8 @@ memory/long_term.json
 memory/long_term.json.*
 memory/*.db
 config/pc_location.json
+config/phone_devices.json
+config/phone_devices.json.tmp
 _backup/
 
 # ── Python build noise ────────────────────────────────────────────────────────

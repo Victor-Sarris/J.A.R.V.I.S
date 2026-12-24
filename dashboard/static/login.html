@@ -1,8 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#07090f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="JARVIS">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <title>JARVIS</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -25,8 +32,8 @@
       justify-content: center;
     }
     .card {
-      width: 340px;
-      padding: 44px 36px;
+      width: min(340px, calc(100vw - 32px));
+      padding: 44px 28px;
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 22px;
@@ -63,11 +70,11 @@
       border: 1.5px solid var(--border);
       border-radius: 14px;
       color: var(--text);
-      font-size: 30px;
+      font-size: 26px;
       font-weight: 700;
       font-family: 'Courier New', monospace;
       text-align: center;
-      letter-spacing: 10px;
+      letter-spacing: 5px;
       text-transform: uppercase;
       outline: none;
       transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
@@ -110,20 +117,6 @@
       40%,80% { transform: translateX(7px); }
     }
     .shake { animation: shake 0.35s ease; }
-    .voice-note {
-      font-size: 10px;
-      color: var(--muted);
-      margin-top: 20px;
-      line-height: 1.6;
-      text-align: left;
-    }
-    .voice-note code {
-      background: rgba(255,255,255,0.07);
-      padding: 1px 4px;
-      border-radius: 3px;
-      font-family: 'Courier New', monospace;
-      font-size: 9px;
-    }
     #reconnecting {
       display: none;
       color: var(--muted);
@@ -135,25 +128,24 @@
 <body>
   <div class="card" id="card">
     <div class="logo"><em>J</em>ARVIS</div>
-    <div class="sub">Remote Access</div>
-    <p id="reconnecting">Reconnecting…</p>
-    <p class="hint">Press <strong style="color:var(--text)">Remote Control</strong> in the JARVIS desktop app to get a QR code or session key.</p>
+    <div class="sub">Acesso Remoto</div>
+    <p id="reconnecting">Reconectando…</p>
+    <p class="hint">Abra <strong style="color:var(--text)">Acesso Remoto</strong> no JARVIS do computador e digite o código que aparece lá.</p>
     <div class="key-wrap">
-      <input class="key-input" id="key" type="text" maxlength="6"
+      <input class="key-input" id="key" type="text" maxlength="8" aria-label="Código"
+             autocapitalize="characters"
              autocomplete="off" autocorrect="off" spellcheck="false"
-             placeholder="· · · · · ·">
+             placeholder="· · · · · · · ·">
     </div>
     <div class="err" id="err"></div>
-    <button class="btn" onclick="doLogin()">CONNECT</button>
-    <p class="voice-note">
-      🎤 <strong style="color:var(--text)">Voice commands:</strong> open
-      <code>chrome://flags</code> on your phone, search
-      <code>Insecure origins treated as secure</code>, add your JARVIS URL, tap Relaunch.
-    </p>
+    <button class="btn" onclick="doLogin()">CONECTAR</button>
   </div>
 
   <script>
-    // Try auto-reconnect with stored device token (set on first QR login)
+    // Os códigos têm este tamanho; ver DashboardServer.new_key().
+    const KEY_LEN = 8;
+
+    // Aparelho já pareado: entra sem código.
     (async function() {
       const devTok = localStorage.getItem('jarvis_device_token');
       if (!devTok) return;
@@ -164,6 +156,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ device_token: devTok }),
         });
+        if (r.status === 401) localStorage.removeItem('jarvis_device_token');
         const d = await r.json();
         if (d.ok && d.token) {
           sessionStorage.setItem('jarvis_key', d.key);
@@ -172,8 +165,6 @@
           return;
         }
       } catch (_) {}
-      // Device token rejected (server restarted) — clear it and show normal form
-      localStorage.removeItem('jarvis_device_token');
       document.getElementById('reconnecting').style.display = 'none';
     })();
 
@@ -182,13 +173,13 @@
 
     inp.addEventListener('input', () => {
       inp.value = inp.value.toUpperCase().replace(/[^A-Z2-9]/g, '');
-      if (inp.value.length === 6) doLogin();
+      if (inp.value.length === KEY_LEN) doLogin();
     });
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 
     async function doLogin() {
       const key = inp.value.trim();
-      if (key.length < 6) { shake(); return; }
+      if (key.length < KEY_LEN) { shake(); return; }
       let data;
       try {
         const r = await fetch('/login', {
@@ -198,17 +189,18 @@
         });
         data = await r.json();
       } catch (e) {
-        document.getElementById('err').textContent = 'Connection error';
+        document.getElementById('err').textContent = 'Sem conexão com o PC';
         shake(); return;
       }
       if (data.ok && data.token) {
         sessionStorage.setItem('jarvis_key', key);
         sessionStorage.setItem('jarvis_token', data.token);
+        localStorage.setItem('jarvis_device_token', data.device_token);
         location.href = '/';
       } else {
         inp.value = '';
         inp.focus();
-        document.getElementById('err').textContent = 'Invalid or expired key';
+        document.getElementById('err').textContent = data.error || 'Código errado ou vencido';
         shake();
       }
     }
