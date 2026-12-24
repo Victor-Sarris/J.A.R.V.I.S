@@ -1,7 +1,9 @@
 import json
+import os
 import re
+import time
 from datetime import datetime
-from threading import Lock
+from threading import RLock
 from pathlib import Path
 import sys
 
@@ -14,7 +16,10 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
-_lock            = Lock()
+BACKUP_PATH      = BASE_DIR / "memory" / "long_term.json.bak"
+# Reentrante: quem altera a memória segura a trava durante o ciclo inteiro
+# (ler -> mudar -> gravar), e as funções de leitura/gravação pegam a mesma trava.
+_lock            = RLock()
 MAX_VALUE_LENGTH = 380
 
 # ── Why there are two very different numbers here ────────────────────────────
@@ -54,22 +59,165 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
-def load_memory() -> dict:
-    if not MEMORY_PATH.exists():
-        return _empty_memory()
+# ── Leitura e gravação do arquivo ─────────────────────────────────────────────
+#
+# Antes, um long_term.json ilegível era lido como "memória vazia" — e o próximo
+# fato salvo gravava esse vazio por cima de tudo. Uma queda de energia no meio
+# de uma gravação bastava. Agora:
+#
+#   - a gravação é atômica: escreve num temporário e troca de uma vez
+#   - a última versão boa fica em long_term.json.bak
+#   - um arquivo corrompido é guardado, e o backup assume o lugar
+#   - se o arquivo existe mas não pôde ser LIDO (antivírus, permissão), nada é
+#     gravado: "não consegui ler" não é o mesmo que "não há nada"
+
+def _notify(msg: str) -> None:
+    print(f"[Memory] {msg}")
+    if _trim_notifier:
+        try:
+            _trim_notifier(f"SYS: {msg}")
+        except Exception:
+            pass
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Lê com algumas tentativas: no Windows outro processo pode segurar o
+    arquivo por um instante. Levanta OSError se continuar inacessível."""
+    for attempt in range(5):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    raise OSError(f"could not read {path}")      # pragma: no cover
+
+
+def _parse(raw: bytes) -> dict:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("memory file is not a JSON object")
+    return data
+
+
+def _replace(src: Path, dst: Path) -> None:
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _write_atomic(path: Path, raw: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    _replace(tmp, path)
+
+
+def _read_store() -> dict:
+    """A memória em disco. Levanta OSError se ela existe e não pôde ser lida."""
     with _lock:
         try:
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                base = _empty_memory()
-                for key in base:
-                    if key not in data:
-                        data[key] = {}
-                return data
+            raw = _read_bytes(MEMORY_PATH)
+        except FileNotFoundError:
             return _empty_memory()
-        except Exception as e:
-            print(f"[Memory] ⚠️ Load error: {e}")
-            return _empty_memory()
+        try:
+            data = _parse(raw)
+        except ValueError as e:                  # inclui JSON e UTF-8 inválidos
+            stamp   = datetime.now().strftime("%Y%m%d-%H%M%S")
+            corrupt = MEMORY_PATH.with_name(f"{MEMORY_PATH.name}.corrupt-{stamp}")
+            _write_atomic(corrupt, raw)
+            try:
+                backup = _read_bytes(BACKUP_PATH)
+                data   = _parse(backup)
+            except (FileNotFoundError, ValueError):
+                _notify(f"Memory file was damaged ({e}) and there is no usable "
+                        f"backup. The damaged copy was kept as {corrupt.name}.")
+                data   = _empty_memory()
+                backup = json.dumps(data).encode("utf-8")
+            else:
+                _notify("Memory file was damaged — restored from the backup. "
+                        f"The damaged copy was kept as {corrupt.name}.")
+            _write_atomic(MEMORY_PATH, backup)
+        for key in _empty_memory():
+            if key not in data:
+                data[key] = {}
+        return data
+
+
+def _write_store(memory: dict, *, purge_backup: bool = False) -> None:
+    """Grava a memória. `purge_backup` grava o mesmo conteúdo no backup — usado
+    ao esquecer algo, para o valor apagado não sobreviver no .bak."""
+    raw = json.dumps(memory, indent=2, ensure_ascii=False).encode("utf-8")
+    with _lock:
+        if purge_backup:
+            _write_atomic(BACKUP_PATH, raw)
+        else:
+            try:
+                previous = _read_bytes(MEMORY_PATH)
+                _parse(previous)                 # só uma versão boa vira backup
+            except (FileNotFoundError, ValueError):
+                pass
+            else:
+                _write_atomic(BACKUP_PATH, previous)
+        _write_atomic(MEMORY_PATH, raw)
+
+
+def load_memory() -> dict:
+    try:
+        return _read_store()
+    except OSError as e:
+        print(f"[Memory] ⚠️ Could not read the memory file: {e}")
+        return _empty_memory()
+
+
+def set_section(name: str, value) -> None:
+    """Troca uma seção inteira (ex.: 'monitors') sem perder o que outra thread
+    gravou no resto do arquivo."""
+    with _lock:
+        memory = _read_store()
+        memory[name] = value
+        _write_store(memory)
+
+
+# ── Segredos não entram na memória ────────────────────────────────────────────
+#
+# Tudo que está aqui fica em texto puro no disco e pode ir para o modelo, no
+# prompt ou por recall_memory. O modelo decide sozinho o que salvar, então a
+# recusa precisa estar aqui e não numa regra de prompt.
+
+_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:passwords?|passwd|pwd|passcode|passphrase|senhas?|pin|puk|cvv|cvc|"
+    r"tokens?|secrets?|segredos?|credentials?|credencia(?:l|is)|otp|2fa|"
+    r"api_?keys?|access_?keys?|private_?keys?|chave_(?:api|acesso|privada|secreta)|"
+    r"seed_phrase|recovery_(?:codes?|phrase))(?:_|$)")
+_SECRET_KEY_OK_RE = re.compile(r"(?:^|_)(?:manager|gerenciador|app)(?:_|$)")
+_SECRET_VALUE_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|senha|pin|cvv|api key|token)\b"
+    r"(?:\s+(?:for|of|da|do|de|to)\s+[^:=]{1,40}?)?\s*(?:[:=]|\bis\b|\bé\b)\s*\S+",
+    re.IGNORECASE)
+_TOKEN_SHAPE_RE = re.compile(
+    r"\bsk-[A-Za-z0-9_-]{20,}|\bAIza[A-Za-z0-9_-]{30,}|\bgh[pousr]_[A-Za-z0-9]{30,}|"
+    r"\bxox[abprs]-[A-Za-z0-9-]{20,}|\bAKIA[A-Z0-9]{16}\b|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def looks_secret(key: str, value: str = "") -> bool:
+    """Este par parece uma senha, chave ou código de acesso?"""
+    k = re.sub(r"[^a-z0-9]+", "_", str(key or "").lower()).strip("_")
+    if _SECRET_KEY_RE.search(k) and not _SECRET_KEY_OK_RE.search(k):
+        return True
+    v = str(value or "")
+    return bool(_SECRET_VALUE_RE.search(v) or _TOKEN_SHAPE_RE.search(v))
 
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
@@ -119,12 +267,7 @@ def save_memory(memory: dict) -> None:
     if not isinstance(memory, dict):
         return
     memory = _trim_to_limit(memory)
-    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+    _write_store(memory)
 
 
 def _truncate_value(val: str) -> str:
@@ -147,7 +290,11 @@ def _recursive_update(target: dict, updates: dict) -> bool:
             if _recursive_update(target[key], value):
                 changed = True
         else:
-            new_val  = _truncate_value(str(value["value"] if isinstance(value, dict) else value))
+            full_val = str(value["value"] if isinstance(value, dict) else value)
+            if looks_secret(key, full_val):
+                print(f"[Memory] 🔒 Refused to store '{key}': looks like a credential")
+                continue
+            new_val  = _truncate_value(full_val)
             entry    = {"value": new_val, "updated": datetime.now().strftime("%Y-%m-%d")}
             existing = target.get(key, {})
             if not isinstance(existing, dict) or existing.get("value") != new_val:
@@ -159,10 +306,19 @@ def _recursive_update(target: dict, updates: dict) -> bool:
 def update_memory(memory_update: dict) -> dict:
     if not isinstance(memory_update, dict) or not memory_update:
         return load_memory()
-    memory = load_memory()
-    if _recursive_update(memory, memory_update):
-        save_memory(memory)
-        print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
+    with _lock:
+        try:
+            memory = _read_store()
+        except OSError as e:
+            _notify(f"Memory file is not readable right now, so nothing was saved: {e}")
+            return _empty_memory()
+        if _recursive_update(memory, memory_update):
+            try:
+                save_memory(memory)
+            except OSError as e:
+                _notify(f"Could not write the memory file, so nothing was saved: {e}")
+                return _empty_memory()
+            print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
     return memory
 
 def _entry_value(entry) -> str:
@@ -237,7 +393,7 @@ def format_memory_for_prompt(memory: dict | None) -> str:
         if key in _IDENTITY_FIELDS:
             continue
         val = _entry_value(entry)
-        if val:
+        if val and not looks_secret(key, val):
             core_lines.append(f"{_pretty(key).title()}: {val}")
 
     # 2. Everything else, most recently updated first
@@ -245,7 +401,7 @@ def format_memory_for_prompt(memory: dict | None) -> str:
     for cat in _CATEGORY_LABELS:
         for key, entry in (memory.get(cat, {}) or {}).items():
             val = _entry_value(entry)
-            if not val:
+            if not val or looks_secret(key, val):
                 continue
             updated = (entry.get("updated", "") if isinstance(entry, dict) else "") or "0000-00-00"
             rest.append((updated, cat, key, val))
@@ -361,7 +517,7 @@ def search_memory(query: str, limit: int = 8) -> str:
             continue                     # skip 'sessions', which is a list
         for key, entry in items.items():
             val = _entry_value(entry)
-            if not val:
+            if not val or looks_secret(key, val):
                 continue
             s = _score(words, cat, key, val) if words else 1
             if s > 0:
@@ -405,18 +561,27 @@ def remember(key: str, value: str, category: str = "notes") -> str:
     valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
     if category not in valid:
         category = "notes"
+    if looks_secret(key, value):
+        return f"Not stored: {category}/{key} looks like a password or access key."
     update_memory({category: {key: {"value": value}}})
     return f"Remembered: {category}/{key} = {value}"
 
 
 def forget(key: str, category: str = "notes") -> str:
-    memory = load_memory()
-    cat    = memory.get(category, {})
-    if key in cat:
-        del cat[key]
-        memory[category] = cat
-        save_memory(memory)
-        return f"Forgotten: {category}/{key}"
+    with _lock:
+        try:
+            memory = _read_store()
+            cat    = memory.get(category, {})
+            found  = key in cat
+            if found:
+                del cat[key]
+                memory[category] = cat
+                _write_store(memory, purge_backup=True)
+        except OSError as e:
+            _notify(f"Could not forget {category}/{key}: {e}")
+            return f"Could not forget {category}/{key}: {e}"
+        if found:
+            return f"Forgotten: {category}/{key}"
     return f"Not found: {category}/{key}"
 
 
@@ -433,24 +598,20 @@ def save_session_summary(summary: str, language: str = "") -> None:
     summary = (summary or "").strip()
     if not summary:
         return
-    memory   = load_memory()
-    sessions = memory.get("sessions", [])
-    if not isinstance(sessions, list):
-        sessions = []
     entry: dict = {
         "date":    datetime.now().strftime("%Y-%m-%d"),
         "summary": summary[:280],
     }
     if language:
         entry["language"] = language
-    sessions.append(entry)
-    memory["sessions"] = sessions[-_SESSION_MAX:]
     with _lock:
-        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        memory   = _read_store()
+        sessions = memory.get("sessions", [])
+        if not isinstance(sessions, list):
+            sessions = []
+        sessions.append(entry)
+        memory["sessions"] = sessions[-_SESSION_MAX:]
+        _write_store(memory)
     print(f"[Memory] 📝 Session saved ({entry['date']}): {summary[:60]}…")
 
 
@@ -463,16 +624,13 @@ def pop_last_session() -> dict | None:
         if not MEMORY_PATH.exists():
             return None
         try:
-            memory   = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            memory   = _read_store()
             sessions = memory.get("sessions", [])
             if not isinstance(sessions, list) or not sessions:
                 return None
             entry = sessions.pop()          # remove the last entry
             memory["sessions"] = sessions
-            MEMORY_PATH.write_text(
-                json.dumps(memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _write_store(memory)
             return entry
         except Exception as e:
             print(f"[Memory] ⚠️ pop_last_session error: {e}")

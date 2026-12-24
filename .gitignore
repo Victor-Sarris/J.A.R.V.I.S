@@ -7,6 +7,8 @@
 # ── Secrets. Committing any of these publishes them. d ──────────────────────────
 config/api_keys.json          # your Gemini API key, plus per-plugin credentials
 config/certs/                 # the dashboard's TLS private key and certificate
+config/*.pem
+config/*.key
 config/whatsapp_web/          # a LINKED WhatsApp session — committing it hands
                               # somebody your WhatsApp account, not just a key
 **/token*.json                # Google OAuth tokens (Gmail / Calendar plugins)
@@ -17,7 +19,10 @@ config/whatsapp_web/          # a LINKED WhatsApp session — committing it hand
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
+memory/long_term.json.*
 memory/*.db
+config/pc_location.json
+_backup/
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/

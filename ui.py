@@ -4829,6 +4829,7 @@ class MainWindow(QMainWindow):
     _log_sig = pyqtSignal(str)
     _state_sig = pyqtSignal(str)
     _content_sig = pyqtSignal(str, str)  # (title, text) — thread-safe content display
+    _secret_sig = pyqtSignal(str, str, int)  # title, text, seconds until it is wiped
     _reconfig_sig = pyqtSignal()  # trigger setup overlay from any thread
     _camera_sig = pyqtSignal(bytes)  # show camera frame preview (small overlay)
     _cam_stream_sig = pyqtSignal(bool)  # True=start live stream, False=stop
@@ -5123,6 +5124,7 @@ class MainWindow(QMainWindow):
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
+        self._secret_sig.connect(self._show_secret)
         self._reconfig_sig.connect(self._show_setup)
         self._camera_sig.connect(self._show_camera_frame)
         self._confirm_sig.connect(self._show_confirm_banner)
@@ -6511,6 +6513,21 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._content_display)
 
         return w
+
+    def _show_secret(self, title: str, text: str, seconds: int):
+        """Slot — mostra algo sigiloso no painel e apaga sozinho.
+
+        Só apaga se o texto ainda for esse: se nesse meio tempo entrou uma
+        busca ou uma revisão, o painel já é de outra pessoa."""
+        self._show_content(title, text)
+        shown = self._content_display.toPlainText()
+
+        def _wipe():
+            if self._content_display.toPlainText() == shown:
+                self._content_display.clear()
+                self._content_panel.hide()
+
+        QTimer.singleShot(max(5, int(seconds)) * 1000, _wipe)
 
     def _show_content(self, title: str, text: str):
         """Slot — runs on Qt main thread. Updates and shows the content panel."""
@@ -7927,6 +7944,11 @@ class JarvisUI:
     def show_content(self, title: str, text: str):
         """Thread-safe: display content in the panel below the HUD."""
         self._win._content_sig.emit(title[:48], text[:4000])
+
+    def show_secret(self, title: str, text: str, seconds: int = 45) -> None:
+        """Thread-safe: como show_content, mas some depois de `seconds`. O texto
+        fica só nesta janela: não vai para o log, o celular nem o modelo."""
+        self._win._secret_sig.emit(title[:48], text[:4000], int(seconds))
 
     def show_quiz(self, topic: str, questions, grade=None) -> None:
         """Thread-safe: put an interactive quiz on the board.

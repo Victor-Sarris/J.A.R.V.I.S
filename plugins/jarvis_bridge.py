@@ -1,5 +1,12 @@
 """
 jarvis_bridge.py — Ponte de comunicação JARVIS <-> Celular via WSS (Tudo em 1).
+
+QUEM PODE CONECTAR
+    A porta fica aberta para a rede inteira, então conectar não basta. Cada
+    action='start' mostra no HUD um código de 8 caracteres, válido por 10
+    minutos e para um único celular. Quem acerta recebe um token, que o
+    navegador guarda para reconectar sozinho até a ponte ser desligada.
+    Antes disso o servidor não aceita comando nem envia notificação.
 """
 
 from __future__ import annotations
@@ -7,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import secrets
 import socket
 import ssl
 import sys
@@ -39,6 +47,80 @@ _server_loop: Optional[asyncio.AbstractEventLoop] = None
 _server_runner: Optional[web.AppRunner] = None
 _connected_clients: set = set()
 _last_phone_status: dict = {}
+
+# ─── Pareamento ──────────────────────────────────────────────────────────────
+_CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # sem 0/O e 1/I/L
+_CODE_TTL = 600.0
+_AUTH_TIMEOUT = 120.0  # tempo para digitar o código depois de abrir a página
+_MAX_TRIES = 6
+_LOCKOUT = 300.0
+
+_pair_code: str = ""
+_pair_expires: float = 0.0
+_tokens: set[str] = set()
+_failures: dict[str, list[float]] = {}
+
+
+def _new_pair_code() -> str:
+    global _pair_code, _pair_expires
+    _pair_code = "".join(secrets.choice(_CODE_CHARS) for _ in range(8))
+    _pair_expires = time.monotonic() + _CODE_TTL
+    return _pair_code
+
+
+def _forget_pairing() -> None:
+    global _pair_code, _pair_expires, _last_phone_status
+    _pair_code, _pair_expires, _last_phone_status = "", 0.0, {}
+    _tokens.clear()
+    _failures.clear()
+
+
+def _authenticate(data, who: str) -> tuple[str | None, str]:
+    """(token, "") se a mensagem prova o pareamento; (None, motivo) se não."""
+    global _pair_code
+    now = time.monotonic()
+    tries = [t for t in _failures.get(who, []) if now - t < _LOCKOUT]
+    _failures[who] = tries
+    if len(tries) >= _MAX_TRIES:
+        return None, "locked"
+    if not isinstance(data, dict) or data.get("type") != "auth":
+        return None, "auth_required"
+
+    token = str(data.get("token") or "")
+    if token:
+        # Token velho (a ponte reiniciou) não é tentativa de adivinhação.
+        known = any(
+            secrets.compare_digest(token.encode(), t.encode()) for t in _tokens
+        )
+        return (token, "") if known else (None, "code_required")
+
+    code = str(data.get("code") or "").strip().upper()
+    if (
+        _pair_code
+        and now < _pair_expires
+        and secrets.compare_digest(code.encode(), _pair_code.encode())
+    ):
+        _pair_code = ""  # uso único
+        _failures.pop(who, None)
+        token = secrets.token_urlsafe(32)
+        _tokens.add(token)
+        return token, ""
+    tries.append(now)
+    return None, "bad_code"
+
+
+def _clean_status(data: dict) -> dict:
+    """Só o que se espera, no tipo esperado: isto é lido pelo modelo."""
+    battery = data.get("battery")
+    if isinstance(battery, bool) or not isinstance(battery, (int, float)):
+        battery = None
+    elif not 0 <= battery <= 100:
+        battery = None
+    return {
+        "battery": "?" if battery is None else int(battery),
+        "charging": data.get("charging") is True,
+    }
+
 
 PLUGIN = {
     "name": "jarvis_bridge",
@@ -79,6 +161,8 @@ _HTML_PAGE = """<!DOCTYPE html>
         button { background: transparent; border: 1px solid #00e5ff; color: #00e5ff; padding: 15px; font-size: 18px; margin: 10px; border-radius: 5px; cursor: pointer; width: 80%; }
         button:active { background: #00e5ff; color: #000; }
         #status { font-weight: bold; margin-bottom: 10px; color: #fff; }
+        #pair { display: none; }
+        #code { background: #000; border: 1px solid #00e5ff; color: #fff; font: 24px monospace; letter-spacing: 4px; text-align: center; text-transform: uppercase; padding: 12px; width: 75%; }
     </style>
 </head>
 <body>
@@ -87,11 +171,33 @@ _HTML_PAGE = """<!DOCTYPE html>
         <div id="status">Desconectado</div>
         <div>Bateria: <span id="battery">--</span></div>
     </div>
+    <div class="card" id="pair">
+        <div>Digite o código que aparece na tela do JARVIS</div><br>
+        <input id="code" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <button onclick="pair()">Parear</button>
+    </div>
     <button onclick="sendCommand('pause_media')">⏯️ Play/Pause</button>
     <button onclick="sendCommand('next_track')">⏭️ Próxima Faixa</button>
 
     <script>
         let ws = null;
+        let paired = false;
+        const errors = {
+            bad_code: "Código errado ou vencido",
+            code_required: "Digite o código",
+            locked: "Muitas tentativas. Espere 5 minutos"
+        };
+
+        function getToken() { try { return localStorage.getItem('jarvis_bridge') || ""; } catch (e) { return ""; } }
+        function setToken(t) { try { localStorage.setItem('jarvis_bridge', t); } catch (e) {} }
+        function showPair(on) { document.getElementById('pair').style.display = on ? 'block' : 'none'; }
+
+        function pair() {
+            const code = document.getElementById('code').value.trim();
+            if (!code) return;
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "auth", code: code }));
+            else connect();
+        }
         
         function log(msg) {
             document.getElementById('status').innerText = msg;
@@ -102,15 +208,26 @@ _HTML_PAGE = """<!DOCTYPE html>
             ws = new WebSocket(`wss://${window.location.host}/ws`);
 
             ws.onopen = () => {
-                log("Conectado!");
-                updateBattery();
-                if (Notification.permission !== "granted") Notification.requestPermission();
+                const token = getToken();
+                if (token) ws.send(JSON.stringify({ type: "auth", token: token }));
+                else { log("Digite o código"); showPair(true); }
             };
 
             ws.onmessage = (event) => {
                 const data = JSON.parse(event.data);
-                if (data.type === "notification") {
-                    if (Notification.permission === "granted") {
+                if (data.type === "auth_ok") {
+                    paired = true;
+                    setToken(data.token);
+                    showPair(false);
+                    log("Conectado!");
+                    updateBattery();
+                    if ('Notification' in window && Notification.permission !== "granted") Notification.requestPermission();
+                } else if (data.type === "auth_error") {
+                    if (data.reason === "code_required") setToken("");
+                    log(errors[data.reason] || "Não autorizado");
+                    showPair(true);
+                } else if (data.type === "notification") {
+                    if ('Notification' in window && Notification.permission === "granted") {
                         new Notification("JARVIS", { body: data.message });
                     } else {
                         alert("JARVIS: " + data.message);
@@ -118,12 +235,12 @@ _HTML_PAGE = """<!DOCTYPE html>
                 }
             };
 
-            ws.onclose = () => log("Desconectado");
+            ws.onclose = () => { paired = false; log("Desconectado"); };
             ws.onerror = () => log("Erro (Aceite o certificado no navegador)");
         }
 
         function sendCommand(action) {
-            if (ws && ws.readyState === WebSocket.OPEN) {
+            if (paired && ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: "command", action: action }));
             } else {
                 alert("Não conectado");
@@ -212,9 +329,36 @@ def _get_local_ip():
         return "127.0.0.1"
 
 
+async def _pair(ws, who: str) -> bool:
+    """Espera o celular provar que está pareado. False encerra a conexão."""
+    deadline = time.monotonic() + _AUTH_TIMEOUT
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            msg = await ws.receive(timeout=left)
+        except asyncio.TimeoutError:
+            return False
+        if msg.type != web.WSMsgType.TEXT:
+            return False
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return False
+        token, why = _authenticate(data, who)
+        if token:
+            await ws.send_json({"type": "auth_ok", "token": token})
+            return True
+        await ws.send_json({"type": "auth_error", "reason": why})
+        if why in ("locked", "auth_required"):
+            return False
+    return False
+
+
 async def _ws_handler(request):
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(max_msg_size=4096)
     await ws.prepare(request)
+    if not await _pair(ws, request.remote or "?"):
+        await ws.close(code=4001, message=b"unauthorized")
+        return ws
     _connected_clients.add(ws)
     print(f"[JarvisBridge] Celular conectado: {request.remote}")
 
@@ -225,7 +369,7 @@ async def _ws_handler(request):
                     data = json.loads(msg.data)
                     if data.get("type") == "status":
                         global _last_phone_status
-                        _last_phone_status = data
+                        _last_phone_status = _clean_status(data)
                     elif data.get("type") == "command":
                         cmd = data.get("action")
                         if cmd == "pause_media":
@@ -239,7 +383,7 @@ async def _ws_handler(request):
                 except Exception:
                     pass
     finally:
-        _connected_clients.remove(ws)
+        _connected_clients.discard(ws)
         print(f"[JarvisBridge] Celular desconectado: {request.remote}")
     return ws
 
@@ -290,6 +434,7 @@ def _stop_server_thread():
     if _server_loop and _server_runner:
         asyncio.run_coroutine_threadsafe(_server_runner.cleanup(), _server_loop)
     _server_thread = None
+    _forget_pairing()
 
 
 # ─── Ações ───────────────────────────────────────────────────────────────────
@@ -304,12 +449,24 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return failed("jarvis_bridge", "Erro SSL.")
         if _start_server_thread():
             url = f"https://{_get_local_ip()}:{_PORT}"
+            code = _new_pair_code()
             if player:
                 try:
                     player.write_log(f"JARVIS: Acesse {url} no celular.")
-                except:
+                    player.show_content(
+                        "PAREAR CELULAR",
+                        f"1. Abra no celular:  {url}\n"
+                        f"2. Digite o código:  {code}\n\n"
+                        "Vale por 10 minutos, para um celular. "
+                        "Para parear outro, peça para ligar a ponte de novo.",
+                    )
+                except Exception:
                     pass
-            return started("jarvis_bridge", url=url, note="Abra no Chrome do celular.")
+            return started(
+                "jarvis_bridge",
+                url=url,
+                note="Abra no Chrome do celular e digite o código que está na tela.",
+            )
         return failed("jarvis_bridge", "Falha ao iniciar servidor.")
 
     elif action == "stop":

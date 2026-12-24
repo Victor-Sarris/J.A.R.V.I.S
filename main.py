@@ -51,7 +51,7 @@ from google import genai
 from google.genai import types
 from ui import JarvisUI
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
+    load_memory, update_memory, format_memory_for_prompt, looks_secret,
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
 )
@@ -1282,7 +1282,10 @@ class JarvisLive:
         name = fc.name
         args = dict(fc.args or {})
 
-        print(f"[JARVIS] 🔧 {name}  {args}")
+        _shown = args
+        if name == "save_memory" and looks_secret(args.get("key", ""), args.get("value", "")):
+            _shown = {**args, "value": "•••"}
+        print(f"[JARVIS] 🔧 {name}  {_shown}")
         self.ui.set_state("THINKING")
 
 
@@ -1290,6 +1293,16 @@ class JarvisLive:
             category = args.get("category", "notes")
             key      = args.get("key", "")
             value    = args.get("value", "")
+            if looks_secret(key, value):
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+                return types.FunctionResponse(
+                    id=fc.id, name=name,
+                    response={"result": (
+                        "NOT saved: this looks like a password or access key, and "
+                        "memory is plain text. Tell the user in one short sentence "
+                        "that you do not store credentials.")}
+                )
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
