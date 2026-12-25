@@ -41,7 +41,7 @@ import subprocess
 import threading
 import time
 
-from core import appidentity, outcome
+from core import appidentity, keys, outcome
 from core.lazyimport import LazyModule, installed
 
 _PYAUTOGUI = installed("pyautogui")
@@ -80,7 +80,9 @@ def _desktop_search(app_name: str) -> bool:
         else:
             pyautogui.press("win")
         time.sleep(_SEARCH_SETTLE)
-        pyautogui.write(app_name, interval=0.05)
+        ok, _why = keys.type_text(app_name)
+        if not ok:
+            return False
         time.sleep(_SEARCH_SETTLE)
         pyautogui.press("enter")
         return True

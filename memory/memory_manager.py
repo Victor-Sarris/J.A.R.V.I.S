@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime
 from threading import RLock
 from pathlib import Path
@@ -343,6 +344,17 @@ _CATEGORY_LABELS = {
     "notes":         "Notes",
 }
 
+
+
+def _categories(memory: dict) -> list[str]:
+    """The known categories, then any other the model made up along the way.
+    Those used to be stored and then never mentioned again."""
+    extra = [c for c, items in memory.items()
+             if isinstance(items, dict) and c not in _CATEGORY_LABELS
+             and c not in ("identity", "monitors")]
+    return [*_CATEGORY_LABELS, *extra]
+
+
 _IDENTITY_FIELDS = ["name", "age", "birthday", "city", "job",
                     "language", "school", "nationality"]
 
@@ -398,7 +410,8 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
     # 2. Everything else, most recently updated first
     rest: list[tuple[str, str, str, str]] = []   # (updated, cat, key, value)
-    for cat in _CATEGORY_LABELS:
+    categories = _categories(memory)
+    for cat in categories:
         for key, entry in (memory.get(cat, {}) or {}).items():
             val = _entry_value(entry)
             if not val or looks_secret(key, val):
@@ -434,7 +447,7 @@ def format_memory_for_prompt(memory: dict | None) -> str:
     # about — would fall off the end.
     indexed: list[str] = []
     if overflow:
-        cats  = [c for c in _CATEGORY_LABELS if overflow.get(c)]
+        cats  = [c for c in categories if overflow.get(c)]
         cursor = {c: 0 for c in cats}
         while cats:
             for cat in list(cats):
@@ -445,7 +458,8 @@ def format_memory_for_prompt(memory: dict | None) -> str:
                 indexed.append(overflow[cat][i])
                 cursor[cat] = i + 1
 
-    for cat, label in _CATEGORY_LABELS.items():
+    for cat in categories:
+        label = _CATEGORY_LABELS.get(cat, _pretty(cat).title())
         if shown.get(cat):
             core_lines.append("")
             core_lines.append(f"{label}:")
@@ -482,24 +496,76 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
 # ── Recall ────────────────────────────────────────────────────────────────────
 
-def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
-    """Cheap lexical relevance. No embeddings, no network, no model call - this
-    runs in well under a millisecond, which is the entire point: recall must
-    cost one model round trip, never two."""
-    hay_key = _pretty(key).lower()
-    hay_val = value.lower()
-    score   = 0
+#
+# Finding a fact by what it MEANS, without embeddings and without the network.
+#
+# Facts are stored in English and asked for in whatever the user speaks, and
+# "música" shares no letters with favorite_music_band. Three things close that,
+# in order of cost:
+#
+#   1. the model writes the query, so it is asked for synonyms in both languages
+#      (see recall_memory in main.py). It already knows what is related to what;
+#   2. a small table of everyday topics, for a query that arrives as one word;
+#   3. when nothing matched well, the NAMES of everything stored come back, and
+#      the model picks. That list is short, and it cannot miss.
+#
+# All local and well under a millisecond: recall costs one round trip, as before.
+
+_TOPICS = [set(t.split()) for t in (
+    "musica music band banda song songs cancao artist artista cantor cantora singer album playlist",
+    "comida food prato dish restaurante restaurant cozinha cuisine lanche snack almoco lunch jantar dinner fome disliked",
+    "bebida drink cafe coffee cha tea cerveja beer vinho wine suco juice",
+    "filme filmes movie movies film serie series show cinema anime tv",
+    "jogo jogos game games videogame gaming played jogar",
+    "livro livros book books leitura reading autor author",
+    "aniversario birthday nascimento born idade age",
+    "familia family mae mother pai father irmao brother irma sister filho son filha daughter primo prima cousin avo grandmother grandfather tio tia uncle aunt",
+    "namorada namorado girlfriend boyfriend esposa wife marido husband parceira parceiro partner casamento wedding relacionamento relationship",
+    "amigo amiga amigos friend friends colega colleague",
+    "trabalho work emprego job empresa company startup cargo role profissao profession chefe boss equipe time team",
+    "escola school faculdade university college curso course formacao formado graduated degree estudo studies",
+    "viagem travel trip viajar destino destination ferias vacation passagem flight",
+    "casa home cidade city endereco address mora lives morar bairro neighborhood hometown natal",
+    "animal pet pets cachorro dog gato cat bicho",
+    "saude health exercicio exercise academia gym treino workout doenca illness alergia allergy remedio medicine medico doctor",
+    "dinheiro money salario salary compra buy comprar purchase preco price desejo wish wishlist presente gift",
+    "computador computer pc notebook laptop specs hardware modelo model",
+    "projeto projetos project projects codigo code programa app sistema meta goal objetivo",
+    "cor color colour favorita favorite preferida preferred gosto likes gosta",
+    "esporte sport futebol soccer football clube club",
+    "idioma lingua language ingles english nivel level",
+    "nome name apelido nickname chama",
+    "navegador browser papel wallpaper fundo",
+    "medo fear terror horror odeia hates detesta dislikes",
+)]
+
+
+def _fold(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text))
+    return "".join(c for c in text if not unicodedata.combining(c)).lower()
+
+
+def _split(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", _fold(text)) if len(w) > 1]
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Equal, or one is the other with an ending ('book' / 'books')."""
+    if a == b:
+        return True
+    short, long = sorted((a, b), key=len)
+    return len(short) >= 4 and long.startswith(short) and len(long) - len(short) <= 3
+
+
+def _score(query_words: list[str], related: set[str], cat: str, key: str, value: str) -> int:
+    in_key, in_val, in_cat = _split(_pretty(key)), _split(value), _split(cat)
+    score = 0
     for w in query_words:
-        if not w:
-            continue
-        if w == hay_key:
-            score += 10
-        elif w in hay_key:
-            score += 6
-        if w in hay_val:
-            score += 3
-        if w in cat:
-            score += 1
+        score += 10 * any(_same_word(w, x) for x in in_key)
+        score += 5 * any(_same_word(w, x) for x in in_val)
+        score += 1 * any(_same_word(w, x) for x in in_cat)
+    score += 4 * any(x in related for x in in_key)
+    score += 1 * any(x in related for x in in_val)
     return score
 
 
@@ -508,10 +574,12 @@ def search_memory(query: str, limit: int = 8) -> str:
 
     An empty query is treated as "show me everything you know", capped - the
     model asks that when the user says "what do you remember about me?"."""
-    memory = load_memory()
-    words  = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
+    memory  = load_memory()
+    words   = _split(query or "")
+    related = set().union(*(t for t in _TOPICS if any(w in t for w in words))) - set(words)
 
     rows: list[tuple[int, str, str, str]] = []
+    names: list[str] = []
     for cat, items in memory.items():
         if not isinstance(items, dict):
             continue                     # skip 'sessions', which is a list
@@ -519,13 +587,23 @@ def search_memory(query: str, limit: int = 8) -> str:
             val = _entry_value(entry)
             if not val or looks_secret(key, val):
                 continue
-            s = _score(words, cat, key, val) if words else 1
+            names.append(_pretty(key))
+            s = _score(words, related, cat, key, val) if words else 1
             if s > 0:
                 rows.append((s, cat, key, val))
 
+    if not names:
+        return "I have not stored anything about this person yet."
+
+    # Nothing hit a word that was asked for: show what there is by name, so the
+    # model can see the one that means the same thing.
+    index = ""
+    if words and max((r[0] for r in rows), default=0) < 5:
+        index = ("\nNames of everything stored: " + ", ".join(names)[:2500]
+                 + "\nIf one of these could answer the question, call recall_memory "
+                   "again with that name. Otherwise it is not stored.")
     if not rows:
-        return (f"Nothing stored about '{query}'." if query
-                else "I have not stored anything about this person yet.")
+        return f"No fact matches '{query}' directly." + index
 
     rows.sort(key=lambda r: (-r[0], r[2]))
     lines = [f"{cat}/{_pretty(key)}: {val}" for _s, cat, key, val in rows[:max(1, limit)]]
@@ -533,7 +611,7 @@ def search_memory(query: str, limit: int = 8) -> str:
              else "Everything currently stored:")
     more  = (f"\n(+{len(rows) - len(lines)} more — search with a narrower keyword)"
              if len(rows) > len(lines) else "")
-    return head + "\n" + "\n".join(lines) + more
+    return head + "\n" + "\n".join(lines) + more + index
 
 
 def all_entries_for_ui() -> list[dict]:

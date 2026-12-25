@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from core import gemini
+from core import confirm, gemini
 from core.outcome import failed, started, unverified
 
 _OS = platform.system()
@@ -62,7 +63,7 @@ PLUGIN = {
         "required": ["description"],
     },
     "behavior": "NON_BLOCKING",
-    "scheduling": "SILENT",
+    "scheduling": "WHEN_IDLE",
     "tier": "extra",
     "brief": "Modela objetos no Blender.",
 }
@@ -190,7 +191,42 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     except Exception as e:
         return failed("blender_modeler", f"Gemini falhou ao gerar o script: {e}")
 
-    # 2. Salva o script num arquivo temporário
+    # 2. O script é código escrito pela IA e roda com o seu usuário: espera o
+    #    botão, como qualquer outro código gerado.
+    def _go() -> str:
+        result = _build(blender_exe, script_code, blend_file, description, player)
+        if player and hasattr(player, "request_say"):
+            try:
+                player.request_say(result)
+            except Exception:
+                pass
+        return result
+
+    risky = _outside_blender(script_code)
+    return confirm.request(
+        key="blender_modeler",
+        title="Rodar no Blender o script que a IA escreveu",
+        detail=f"Modelo: {description[:120]}. "
+        + (f"ATENÇÃO, usa {risky}. " if risky else "Só usa a biblioteca do Blender. ")
+        + f"{len(script_code.splitlines())} linhas.",
+        run=_go,
+        seconds=180,
+    )
+
+
+def _outside_blender(script: str) -> str:
+    """Módulos que um modelo 3D não precisa, para avisar na confirmação."""
+    needed = {"bpy", "bmesh", "mathutils", "math", "random", "colorsys", "itertools"}
+    found = re.findall(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", script, re.M)
+    odd = [m for m in dict.fromkeys(found) if m not in needed]
+    odd += [w for w in ("exec", "eval", "__import__", "open") if re.search(rf"(?<![\w.]){w}\s*\(", script)]
+    return ", ".join(odd[:6])
+
+
+def _build(
+    blender_exe: str, script_code: str, blend_file: str, description: str, player
+) -> str:
+    # Salva o script num arquivo temporário
     temp_fd, temp_path = tempfile.mkstemp(suffix=".py", text=True)
     try:
         with os.fdopen(temp_fd, "w", encoding="utf-8") as f:

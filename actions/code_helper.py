@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 import sys
 import json
@@ -18,7 +19,7 @@ MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the
 # fallback ladder. Writing a model name here is what left this file hanging
 # forever whenever that one alias was unwell.
-from core import gemini
+from core import confirm, gemini, outcome
 
 
 def _get_api_key() -> str:
@@ -208,9 +209,60 @@ Fixed code:"""
     return _clean_code(response.text)
 
 
+# Running a file is the one thing here that cannot be taken back, so it waits for
+# the button (core/confirm.py). The same file, unchanged, with the same arguments
+# is not asked about twice in a session: the person already read that one.
+CONFIRM_SECONDS = 300
+_approved: set[str] = set()
+
+
+def _fingerprint(path: Path, args) -> str:
+    try:
+        body = path.read_bytes()
+    except OSError:
+        body = b""
+    seed = f"{path.resolve()}\0{args!r}\0".encode("utf-8", "replace")
+    return hashlib.sha256(seed + body).hexdigest()
+
+
+def _ask_to_run(path: Path, args, why: str, run) -> str:
+    """Run at once if this exact file was approved before; otherwise ask."""
+    mark = _fingerprint(path, args)
+    if mark in _approved:
+        return run()
+
+    def _go() -> str:
+        if _fingerprint(path, args) != mark:
+            return f"{path.name} changed while waiting, so it was not run."
+        _approved.add(mark)
+        return run()
+
+    try:
+        lines = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        lines = 0
+    return confirm.request(
+        key="code_helper",
+        title=f"Rodar {path.name}",
+        detail=f"{why} {lines} linhas, em {path.parent}." + (f" Argumentos: {args}" if args else ""),
+        run=_go,
+        seconds=CONFIRM_SECONDS,
+    )
+
+
+def _python() -> str:
+    """Never pythonw.exe — that is what the shortcut starts, and it is mute."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").exists():
+        exe = exe.with_name("python.exe")
+    return str(exe)
+
+
 def _run_file(path: Path, args: list, timeout: int) -> str:
+    if isinstance(args, str):
+        args = args.split()
     interpreters = {
-        ".py":  [sys.executable],
+        ".py":  [_python()],
         ".js":  ["node"],
         ".ts":  ["ts-node"],
         ".sh":  ["bash"],
@@ -261,6 +313,14 @@ def _build(description, language, output_path, args, timeout, speak=None, player
         if speak: speak(msg)
         return msg
 
+    return (f"The code is written to {path} and has NOT been run yet. "
+            + _ask_to_run(path, args, "Código escrito pela IA; vai rodar e corrigir "
+                          f"até {MAX_BUILD_ATTEMPTS} vezes.",
+                          lambda: _run_and_fix(code, path, args, timeout, description,
+                                               speak, player)))
+
+
+def _run_and_fix(code, path, args, timeout, description, speak, player) -> str:
     last_output = ""
     for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
         print(f"[Code] 🔄 Attempt {attempt}/{MAX_BUILD_ATTEMPTS}")
@@ -374,7 +434,7 @@ Explanation:"""
         return f"Could not explain code: {e}"
 
 
-def _run_action(file_path, args, timeout, player) -> str:
+def _run_action(file_path, args, timeout, player, speak=None) -> str:
     if not file_path:
         return "Please provide a file path to run, sir."
     p = Path(file_path)
@@ -382,7 +442,19 @@ def _run_action(file_path, args, timeout, player) -> str:
         return f"File not found: {file_path}"
     if player:
         player.write_log(f"[Code] Running {p.name}...")
-    return _run_file(p, args, timeout)
+
+    def _go() -> str:
+        output = _run_file(p, args, timeout)
+        if speak and not in_turn[0]:
+            speak(f"[RESULT] {p.name} finished. Tell the user in one or two "
+                  f"sentences what it printed.\n"
+                  + outcome.untrusted("program", output[:1500]))
+        return output
+
+    in_turn = [True]     # answered in this same call: the result goes back normally
+    result  = _ask_to_run(p, args, "Arquivo no seu computador.", _go)
+    in_turn[0] = False
+    return result
 
 
 def _optimize_action(file_path, code, language, output_path, player) -> str:
@@ -570,7 +642,7 @@ def code_helper(
         return _explain_action(file_path, code, player)
 
     elif action == "run":
-        return _run_action(file_path, args, timeout, player)
+        return _run_action(file_path, args, timeout, player, speak)
 
     elif action == "build":
         return _build(description, language, output_path, args, timeout, speak, player)

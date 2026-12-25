@@ -1,5 +1,5 @@
 """
-obsidian.py — consulta as suas anotações do Obsidian.
+obsidian.py — consulta e escreve as suas anotações do Obsidian.
 
 "o que eu anotei sobre o servidor?" → busca nas notas e o JARVIS responde.
 "qual é a senha da conta X?"        → acha a nota e mostra NA TELA.
@@ -18,9 +18,11 @@ O QUE O MODELO RECEBE NA BUSCA COMUM
     senha solta no meio de um texto, sem a palavra "senha" por perto, pode
     passar. Pastas em "Pastas ignoradas" nunca são lidas.
 
-SOMENTE LEITURA
-    Nada aqui escreve no cofre. O texto das notas volta em untrusted(), porque
-    uma nota pode ter um trecho colado da web.
+ESCREVER SÓ ACRESCENTA
+    "anota isso" cria uma nota ou põe o texto no fim de uma que já existe. Nada
+    aqui altera nem apaga o que você escreveu, e "desfaz" tira o que foi posto.
+    O texto das notas volta em untrusted(), porque uma nota pode ter um trecho
+    colado da web.
 """
 
 from __future__ import annotations
@@ -33,9 +35,11 @@ import sys
 import threading
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from core.outcome import ask, done, failed, untrusted
+from core.undo import push_undo
 from memory.config_manager import get_plugin_config
 
 _NS = "obsidian"
@@ -45,6 +49,8 @@ _MAX_NOTES = 20_000
 _HITS = 5
 _EXCERPT = 700
 _READ_MAX = 6000
+_FOLDER = "JARVIS"  # onde nascem as notas novas, se nada for configurado
+_INBOX = "Anotações rápidas"
 
 PLUGIN = {
     "name": "obsidian",
@@ -53,7 +59,8 @@ PLUGIN = {
         "perguntar algo que pode estar anotado: 'o que eu anotei sobre X?', "
         "'procura nas minhas notas', 'lê a nota Y', e SEMPRE que pedir uma "
         "senha, login, PIN ou chave ('qual é a senha da conta X?', com "
-        "action='secret'). Senhas aparecem na tela e não voltam para você: diga "
+        "action='secret'). Para anotar algo ('anota isso', 'cria uma nota sobre "
+        "X', 'adiciona na lista de compras') use action='write'. Senhas aparecem na tela e não voltam para você: diga "
         "que está na tela, nunca invente nem tente ler por outra ferramenta ou "
         "por captura de tela. NÃO use para fatos que você mesmo memorizou "
         "(use recall_memory) nem para arquivos comuns (use file_controller)."
@@ -63,10 +70,11 @@ PLUGIN = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "enum": ["search", "read", "secret", "status"],
+                "enum": ["search", "read", "secret", "write", "status"],
                 "description": (
                     "search = buscar um assunto; read = ler uma nota pelo título; "
-                    "secret = senha, login, PIN ou chave; status = qual cofre "
+                    "secret = senha, login, PIN ou chave; write = criar uma nota "
+                    "ou acrescentar a uma existente; status = qual cofre "
                     "está em uso e quantas notas tem."
                 ),
             },
@@ -78,11 +86,26 @@ PLUGIN = {
                     "Pode juntar sinônimos. Ex: 'servidor nextcloud backup'."
                 ),
             },
+            "title": {
+                "type": "STRING",
+                "description": (
+                    "Só em write: título da nota, no idioma do usuário. Se já "
+                    "existir uma com esse título, o texto vai para o fim dela. "
+                    "Deixe vazio para uma anotação rápida, sem nota própria."
+                ),
+            },
+            "text": {
+                "type": "STRING",
+                "description": (
+                    "Só em write: o que anotar, no idioma do usuário, em Markdown "
+                    "simples. Escreva o que ele disse, sem inventar detalhes."
+                ),
+            },
         },
         "required": ["action"],
     },
     "tier": "extra",
-    "brief": "Busca nas notas do Obsidian; senhas aparecem só na tela.",
+    "brief": "Busca e escreve notas no Obsidian; senhas aparecem só na tela.",
 }
 
 
@@ -568,6 +591,92 @@ def _do_read(notes: list[_Note], query: str) -> str:
     return untrusted("obsidian", f"# {note.title}\n{text}")
 
 
+def _ignored(vault: Path, target: Path, ignored: str) -> bool:
+    skip = {_fold(p.strip().strip("/\\")) for p in ignored.split(",") if p.strip()}
+    parts = target.relative_to(vault).parts[:-1]
+    paths = {_fold(p) for p in parts} | {
+        _fold("/".join(parts[: i + 1])) for i in range(len(parts))
+    }
+    return bool(paths & skip) or any(p.startswith(".") for p in parts)
+
+
+def _undo_write(path: Path, before: int | None, added: bytes):
+    """Desfaz só se a nota ainda termina no que foi escrito aqui: se você já
+    mexeu nela, o texto é seu."""
+
+    def _undo() -> str:
+        raw = path.read_bytes()
+        if not raw.endswith(added) or (before is None and raw != added):
+            return "A nota mudou depois disso, então não mexi nela."
+        if before is None:
+            path.unlink()
+            return "Nota removida."
+        with open(path, "r+b") as f:
+            f.truncate(before)
+        return "Texto removido da nota."
+
+    return _undo
+
+
+def _do_write(vault: Path, notes: list[_Note], parameters: dict, config: dict) -> str:
+    text = str(parameters.get("text") or "").strip()
+    title = str(parameters.get("title") or "").strip().removesuffix(".md")
+    if not text:
+        return ask("obsidian", "o que é para anotar?")
+
+    folder = str(config.get("new_folder") or _FOLDER).strip().strip("/\\")
+    quick = not title
+    title = title or _INBOX
+    same = [n for n in notes if _fold(n.title) == _fold(title)]
+    if len(same) > 1:
+        return ask(
+            "obsidian",
+            "mais de uma nota tem esse título. Em qual delas?",
+            options=", ".join(n.rel for n in same[:6]),
+        )
+    if same:
+        path = vault / same[0].rel
+    else:
+        # O que o Windows ou o Obsidian não aceitam em nome de arquivo.
+        name = re.sub(r'[<>:"/\\|?*#^\[\]\x00-\x1f]', " ", title)
+        name = re.sub(r"\s+", " ", name).strip(" .")[:120]
+        if not name:
+            return ask("obsidian", "qual o título da nota?")
+        path = vault / folder / f"{name}.md"
+    root = vault.resolve()
+    if not path.resolve().is_relative_to(root):
+        return failed("obsidian", "essa pasta fica fora do cofre")
+    if _ignored(vault, path, str(config.get("ignored") or "")):
+        return failed("obsidian", "essa nota fica numa pasta que o JARVIS deve ignorar")
+
+    if quick:
+        text = f"- {datetime.now():%d/%m/%Y %H:%M} — " + text.replace("\n", "\n  ")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        exists = path.exists()
+        raw = path.read_bytes() if exists else b""
+        gap = "" if not raw.strip() else "\n" if quick else "\n\n"
+        if raw.endswith(b"\n") and gap:
+            gap = gap[1:]
+        addition = gap + text + "\n"
+        if b"\r\n" in raw:
+            addition = addition.replace("\n", "\r\n")
+        added = addition.encode("utf-8")
+        # Acrescenta no fim em vez de regravar: o Obsidian pode estar com a nota
+        # aberta, e um arquivo regravado pela metade é nota perdida.
+        with open(path, "ab" if exists else "xb") as f:
+            f.write(added)
+    except OSError as e:
+        return failed("obsidian", f"não consegui gravar a nota: {type(e).__name__}")
+    push_undo(f"anotação em '{path.stem}'", _undo_write(path, len(raw) if exists else None, added))
+    return done(
+        "obsidian",
+        note=path.relative_to(vault).as_posix(),
+        created=not exists,
+        appended=exists,
+    )
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action") or "search").strip().lower()
     query = str(parameters.get("query") or "").strip()
@@ -577,6 +686,8 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     if vault is None:
         return failed("obsidian", why)
     notes = _load(vault, str(config.get("ignored") or ""))
+    if action == "write":
+        return _do_write(vault, notes, parameters, config)
     if not notes:
         return failed("obsidian", "o cofre não tem nenhuma nota .md", vault=vault.name)
 
@@ -612,6 +723,12 @@ PLUGIN_SETTINGS = {
             "label": "Pastas ignoradas (separe por vírgula)",
             "type": "text",
             "placeholder": "Diario, Trabalho/Confidencial",
+        },
+        {
+            "key": "new_folder",
+            "label": "Pasta das notas novas",
+            "type": "text",
+            "placeholder": _FOLDER,
         },
     ],
     "action": {"label": "TESTAR", "run": _test},

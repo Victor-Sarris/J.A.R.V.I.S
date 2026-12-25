@@ -24,7 +24,8 @@ import threading
 import time
 from pathlib import Path
 
-from dashboard import tailscale
+from core import confirm
+from dashboard import passkey, tailscale
 from dashboard.phones import PhoneBook, device_name
 
 _DEPS_OK = False
@@ -465,6 +466,8 @@ def _ensure_network_access(*ports: int) -> None:
         return
 
     # ── Linux ─────────────────────────────────────────────────────────────────
+    port = ports[0]      # the one the dashboard answers on by default
+
     def _privileged(cmd: list[str]) -> bool:
         for prefix in (["pkexec"], ["sudo", "-n"]):
             try:
@@ -718,6 +721,11 @@ class DashboardServer:
         self._secure_url                  = ""
         self._secure_hint                 = ""
         self._tunnel: threading.Thread | None = None
+        # Phones playing JARVIS's voice: socket → its outgoing queue and whether
+        # it asked for the computer's own speakers to stay quiet meanwhile.
+        self._speakers: dict[WebSocket, dict] = {}
+        self._challenges                  = passkey.Challenges()
+        confirm.subscribe(self._on_confirm)
         # token -> issued-at. A set had no way to expire anything; this does,
         # and `_auth` sweeps as it reads so nothing has to run a timer.
         self._tokens: dict[str, float]    = {}
@@ -899,6 +907,63 @@ class DashboardServer:
         return asyncio.run_coroutine_threadsafe(
             self._revoke(None), self._loop).result(10)
 
+    # ── the voice, on the phone ──────────────────────────────────────────
+
+    @property
+    def speaker_count(self) -> int:
+        return len(self._speakers)
+
+    @property
+    def speaker_solo(self) -> bool:
+        """Should the computer stay quiet because a phone is doing the talking?"""
+        return any(s["solo"] for s in self._speakers.values())
+
+    def feed_speaker(self, pcm: bytes) -> None:
+        """24 kHz mono 16-bit, at the moment it goes to the speakers. Event-loop
+        thread only. Never waits: a phone with a bad signal loses sound, the
+        computer does not lose its place."""
+        for s in self._speakers.values():
+            q = s["queue"]
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(pcm)
+
+    def flush_speaker(self) -> None:
+        """Interrupted: drop what the phones have not played yet. Any thread."""
+        def _flush():
+            for s in self._speakers.values():
+                while not s["queue"].empty():
+                    s["queue"].get_nowait()
+                s["queue"].put_nowait(None)
+        if self._loop and self._speakers:
+            self._loop.call_soon_threadsafe(_flush)
+
+    # ── confirmations, on the phone ──────────────────────────────────────
+
+    def _on_confirm(self, request: dict | None) -> None:
+        """core/confirm.py has a new request, or the last one is over."""
+        if self._loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._send_all(
+            {"type": "confirm", "request": request}), self._loop)
+        able = self._phones.confirmers() if request else []
+        if able:
+            def _push():
+                for device in able:
+                    self._phones.push("JARVIS pede confirmação", request["title"],
+                                      self._contact(), device)
+            threading.Thread(target=_push, daemon=True, name="confirm-push").start()
+
+    async def _send_all(self, msg: dict, device: str | None = None) -> None:
+        """To open pages, without keeping it: a button that is gone must not
+        come back when a phone reconnects."""
+        for ws, tok in list(self._clients.items()):
+            if device in (None, self._token_device.get(tok)):
+                try:
+                    await ws.send_json(msg)
+                except Exception:
+                    self._clients.pop(ws, None)
+
     def _contact(self) -> str:
         # Push services want an address for whoever is sending. Apple refuses a
         # made-up local one, so it is the page's own https address.
@@ -909,7 +974,9 @@ class DashboardServer:
         count = self._phones.remove_all(but=self._token_device.get(mine or ""))
         for tok in [t for t in self._tokens if t != mine]:
             self._drop_token(tok)
-        for ws, tok in list(self._clients.items()):
+        sockets = [*self._clients.items(),
+                   *((ws, s["token"]) for ws, s in self._speakers.items())]
+        for ws, tok in sockets:
             if tok != mine:
                 self._clients.pop(ws, None)
                 try:
@@ -1211,6 +1278,139 @@ class DashboardServer:
                     {"type": "sys", "text": "Microfone do celular desligado."}
                 ))
 
+        @app.websocket("/ws/speaker")
+        async def speaker_ws(websocket: WebSocket, token: str = "", solo: int = 0):
+            """JARVIS's voice, to a phone that asked to hear it."""
+            tok = token.strip()
+            await websocket.accept()
+            if not _valid(tok):
+                await websocket.close(code=4001)
+                return
+            queue: asyncio.Queue = asyncio.Queue(maxsize=25)   # ~5 s
+            mine = {"queue": queue, "solo": bool(solo), "token": tok}
+
+            async def _pump():
+                while True:
+                    pcm = await queue.get()
+                    if pcm is None:
+                        await websocket.send_text("flush")
+                    else:
+                        await websocket.send_bytes(pcm)
+
+            self._speakers[websocket] = mine
+            pump = asyncio.create_task(_pump())
+            try:
+                while True:
+                    text = await websocket.receive_text()
+                    if text in ("solo", "both"):
+                        mine["solo"] = text == "solo"
+            except (WebSocketDisconnect, RuntimeError, KeyError):
+                pass
+            finally:
+                self._speakers.pop(websocket, None)
+                pump.cancel()
+
+        # ── Confirming an action from the phone ──────────────────────────────
+        #
+        # Two steps, both ending in a signature only the phone's own fingerprint
+        # or PIN can release (dashboard/passkey.py). Enrolling a phone is itself
+        # a confirmation, answered at the computer: whoever holds a stolen
+        # session cannot make themselves a confirmer.
+
+        def _device(req: Request) -> str:
+            return self._token_device.get(
+                req.headers.get("authorization", "").removeprefix("Bearer ").strip(), "")
+
+        async def _body(req: Request) -> dict:
+            try:
+                data = await req.json()
+            except Exception:
+                return {}
+            return data if isinstance(data, dict) else {}
+
+        def _refuse(why: str, status: int = 400):
+            return JSONResponse({"ok": False, "error": why}, status_code=status)
+
+        @app.post("/api/passkey/begin")
+        async def passkey_begin(req: Request):
+            if not _auth(req):
+                return _refuse("Unauthorized", 401)
+            if not self._secure_url:
+                return _refuse("só funciona pelo endereço do Tailscale")
+            return JSONResponse({
+                "ok": True, "challenge": self._challenges.new(_device(req), "enrol")})
+
+        @app.post("/api/passkey/finish")
+        async def passkey_finish(req: Request):
+            if not _auth(req):
+                return _refuse("Unauthorized", 401)
+            device = _device(req)
+            key, why = passkey.register(
+                await _body(req), self._challenges.take(device, "enrol"), self._secure_url)
+            if key is None:
+                return _refuse(why)
+            if confirm.pending_title():
+                return _refuse("há outra confirmação esperando no PC; responda ela primeiro")
+            name = self._phones.names().get(device, "Celular")
+
+            def _allow() -> str:
+                ok = self._phones.set_passkey(device, key)
+                asyncio.run_coroutine_threadsafe(self._send_all(
+                    {"type": "passkey", "on": ok}, device), self._loop)
+                return "Pronto." if ok else "O celular não está mais pareado."
+
+            confirm.request(
+                key="passkey", title=f"Deixar este {name} confirmar ações",
+                detail="Ele vai poder autorizar desligar o PC, rodar código e outras "
+                       "ações perigosas, sempre com a digital ou o PIN. Só aceite se "
+                       "foi você que pediu agora, no celular.",
+                run=_allow)
+            return JSONResponse({"ok": True})
+
+        @app.post("/api/passkey/remove")
+        async def passkey_remove(req: Request):
+            if not _auth(req):
+                return _refuse("Unauthorized", 401)
+            self._phones.set_passkey(_device(req), None)
+            return JSONResponse({"ok": True})
+
+        @app.post("/api/confirm/begin")
+        async def confirm_begin(req: Request):
+            if not _auth(req):
+                return _refuse("Unauthorized", 401)
+            device  = _device(req)
+            key     = self._phones.passkey(device)
+            waiting = confirm.current()
+            wanted  = str((await _body(req)).get("id", ""))
+            if not key:
+                return _refuse("este celular ainda não pode confirmar ações")
+            if not waiting or waiting["id"] != wanted:
+                return _refuse("esse pedido já foi respondido ou venceu")
+            return JSONResponse({"ok": True, "credential": key["id"],
+                                 "challenge": self._challenges.new(device, wanted)})
+
+        @app.post("/api/confirm")
+        async def confirm_ep(req: Request):
+            if not _auth(req):
+                return _refuse("Unauthorized", 401)
+            body   = await _body(req)
+            device = _device(req)
+            wanted = str(body.get("id", ""))
+            if not wanted:
+                return _refuse("pedido sem identificação")
+            if body.get("accept") is True:
+                why = passkey.verify(
+                    self._phones.passkey(device), body.get("proof") or {},
+                    self._challenges.take(device, wanted), self._secure_url)
+                if why:
+                    return _refuse(why, 403)
+                accepted = True
+            else:
+                accepted = False     # stopping something needs no proof
+            if not confirm.resolve(accepted, wanted):
+                return _refuse("esse pedido já foi respondido ou venceu")
+            return JSONResponse({"ok": True})
+
         # ── File sharing ──────────────────────────────────────────────────────
 
         def _safe_filename(raw: str) -> str:
@@ -1321,6 +1521,8 @@ class DashboardServer:
                     "state":      self._state,
                     "secure_url": self._secure_url,
                     "vapid":      self._phones.public_key(),
+                    "passkey":    bool(self._phones.passkey(device)),
+                    "confirm":    confirm.current(),
                 })
                 # Until there is nothing left, because more can arrive while
                 # these are being sent.

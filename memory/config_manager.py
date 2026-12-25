@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 def get_base_dir() -> Path:
@@ -17,22 +19,68 @@ def ensure_config_dir() -> None:
 def config_exists() -> bool:
     return CONFIG_FILE.exists()
 
+# ── Changing one key without risking the rest ────────────────────────────────
+#
+# Every setter used to read the file, fall back to {} if that failed, and write
+# the result. One failed read — an antivirus holding the file, a write cut short
+# by a power loss — and flipping a switch in the drawer erased the API key, every
+# plugin's settings and everything else. So now:
+#
+#   * writing is atomic: a temporary file, then one rename
+#   * a file that cannot be READ right now is left alone; the change is dropped
+#   * a file that is damaged is kept aside before starting a new one
+
+class _Unreadable(dict):
+    """What _read_for_update returns when the file is there but out of reach."""
+
+
+def _read_for_update() -> dict:
+    for attempt in range(4):
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except ValueError as e:
+            kept = CONFIG_FILE.with_name("api_keys.damaged.json")
+            print(f"[Config] ⚠️ api_keys.json is damaged ({e}); kept as {kept.name}")
+            try:
+                os.replace(CONFIG_FILE, kept)
+            except OSError:
+                return _Unreadable()
+            return {}
+        except OSError:
+            time.sleep(0.05 * (attempt + 1))
+    print("[Config] ⚠️ api_keys.json is not readable right now; nothing was changed")
+    return _Unreadable()
+
+
+def _write_config(data: dict) -> None:
+    if isinstance(data, _Unreadable):
+        return
+    tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        for attempt in range(4):
+            try:
+                os.replace(tmp, CONFIG_FILE)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except OSError as e:
+        print(f"[Config] ⚠️ could not save api_keys.json: {e}")
+
+
 def save_api_keys(gemini_api_key: str) -> None:
     ensure_config_dir()
 
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
 
     data["gemini_api_key"] = gemini_api_key.strip()
 
-    CONFIG_FILE.write_text(
-        json.dumps(data, indent=2),
-        encoding="utf-8"
-    )
+    _write_config(data)
 
 def load_api_keys() -> dict:
     if not CONFIG_FILE.exists():
@@ -64,15 +112,10 @@ def get_user_name() -> str:
 def save_assistant_config(assistant_name: str, user_name: str) -> None:
     """Persist assistant name and user name to config."""
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     data["assistant_name"] = assistant_name.strip() or "JARVIS"
     data["user_name"] = user_name.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 # ── Assistant voice ──────────────────────────────────────────────────────────
@@ -93,15 +136,10 @@ def save_voice(voice_name: str) -> None:
     """Persist the chosen Live voice. Unknown names collapse to the default so a
     bad value can never reach the API and break the session."""
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     v = (voice_name or "").strip()
     data["voice_name"] = v if v in AVAILABLE_VOICES else DEFAULT_VOICE
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def get_wake_word_enabled() -> bool:
@@ -111,14 +149,9 @@ def get_wake_word_enabled() -> bool:
 
 def save_wake_word_enabled(enabled: bool) -> None:
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     data["wake_word_enabled"] = bool(enabled)
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def get_push_to_talk_enabled() -> bool:
@@ -149,6 +182,38 @@ def get_hud_style() -> str:
 def save_hud_style(style: str) -> None:
     s = str(style or "").strip().lower()
     _save_flag("hud_style", s if s in HUD_STYLES else "face")
+
+
+# ── Interface extras ─────────────────────────────────────────────────────────
+
+def get_sounds_enabled() -> bool:
+    """The short interface sounds in core/sfx.py."""
+    return bool(load_api_keys().get("sounds_enabled", True))
+
+
+def save_sounds_enabled(enabled: bool) -> None:
+    _save_flag("sounds_enabled", bool(enabled))
+
+
+def get_mini_enabled() -> bool:
+    """Show the small floating core while the window is minimised."""
+    return bool(load_api_keys().get("mini_enabled", True))
+
+
+def save_mini_enabled(enabled: bool) -> None:
+    _save_flag("mini_enabled", bool(enabled))
+
+
+def get_mini_position() -> tuple[int, int] | None:
+    pos = load_api_keys().get("mini_position")
+    if (isinstance(pos, list) and len(pos) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in pos)):
+        return pos[0], pos[1]
+    return None
+
+
+def save_mini_position(x: int, y: int) -> None:
+    _save_flag("mini_position", [int(x), int(y)])
 
 
 # ── Live-session tuning ──────────────────────────────────────────────────────
@@ -206,17 +271,12 @@ def get_turn_tuning() -> dict:
 
 def save_turn_tuning(values: dict) -> None:
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     cur = data.get("turn_tuning")
     cur = dict(cur) if isinstance(cur, dict) else {}
     cur.update(values or {})
     data["turn_tuning"] = cur
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def get_proactive_audio_enabled() -> bool:
@@ -256,14 +316,9 @@ def save_media_resolution(value: str) -> None:
 def _save_flag(key: str, value) -> None:
     """Read-modify-write one key without disturbing the rest of the config."""
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     data[key] = bool(value) if isinstance(value, bool) else value
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def get_brief_enabled() -> bool:
@@ -272,14 +327,9 @@ def get_brief_enabled() -> bool:
 
 def save_brief_enabled(enabled: bool) -> None:
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     data["morning_brief_enabled"] = enabled
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 # ── Audio devices ────────────────────────────────────────────────────────────
@@ -296,14 +346,9 @@ def _patch_config(**fields) -> None:
     setting is one line, and there is one place where a corrupt config file is
     handled instead of nine."""
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     data.update(fields)
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def get_input_device() -> str:
@@ -351,12 +396,7 @@ def save_plugin_config(namespace: str, values: dict) -> None:
     """Merge `values` into a namespace's stored config (read-modify-write, like
     every other helper here). Only the provided keys are touched."""
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     pc = data.get("plugin_config")
     if not isinstance(pc, dict):
         pc = {}
@@ -366,23 +406,18 @@ def save_plugin_config(namespace: str, values: dict) -> None:
     cur.update(values)
     pc[namespace] = cur
     data["plugin_config"] = pc
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 
 def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
     plugins_cfg = data.get("plugins_enabled")
     if not isinstance(plugins_cfg, dict):
         plugins_cfg = {}
     plugins_cfg[plugin_name] = enabled
     data["plugins_enabled"] = plugins_cfg
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)
 
 # ── Providers: local STT/LLM/TTS and non-Gemini APIs ─────────────────────────
 # Stored here rather than in a file of their own, for the same reason plugin
@@ -516,12 +551,7 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
     that only edited one does not have to send the others.
     """
     ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = _read_for_update()
 
     block = data.get("providers")
     block = dict(block) if isinstance(block, dict) else {}
@@ -550,4 +580,4 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
         block["sidecar_first"] = bool(sidecar_first)
 
     data["providers"] = block
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    _write_config(data)

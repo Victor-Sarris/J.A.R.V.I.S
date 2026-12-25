@@ -16,8 +16,9 @@ BASE_DIR         = get_base_dir()
 API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
 PROJECTS_DIR     = Path.home() / "Desktop" / "JarvisProjects"
 MAX_FIX_ATTEMPTS = 5
+CONFIRM_SECONDS  = 300   # time to look at the code before answering
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
-from core import gemini
+from core import confirm, gemini
 
 MODEL_PLANNER    = gemini.SMART
 MODEL_WRITER     = gemini.SMART
@@ -38,6 +39,60 @@ def _get_model(model_name: str = gemini.SMART):
             return resp
 
     return _W()
+
+
+# ── What generated code may touch before a human has said yes ────────────────
+#
+# Planning and writing files is harmless and happens at once. Installing packages
+# and running the result is not: a web page the assistant read could be behind
+# the request, and a package name a model made up may belong to a stranger. So
+# both wait for the button (core/confirm.py), which names the packages and the
+# command. A package that turns up later, and was not on that list, asks again.
+#
+# Packages go into the project's own .venv. That keeps JARVIS's environment
+# clean; it is NOT a sandbox — the code runs as you, which is why it asks.
+
+_PACKAGE_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9,_-]+\])?"
+    r"(?:[<>=!~]=?[A-Za-z0-9.*+]+(?:,[<>=!~]=?[A-Za-z0-9.*+]+)*)?")
+
+
+def _clean_packages(dependencies) -> list[str]:
+    """Only things pip reads as a package. '--index-url=…' is a flag, and a URL
+    is somebody's server."""
+    out = []
+    for dep in dependencies or []:
+        dep = re.sub(r"\s+", "", str(dep))
+        if _PACKAGE_RE.fullmatch(dep) and dep not in out:
+            out.append(dep)
+    return out
+
+
+def _package_name(dep: str) -> str:
+    return re.split(r"[\[<>=!~]", dep)[0].lower().replace("_", "-")
+
+
+def _inside(project_dir: Path, file_path: str) -> Path:
+    """The file's real path, refused if it would land outside the project."""
+    root   = project_dir.resolve()
+    target = (root / str(file_path)).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"'{file_path}' is outside the project folder")
+    return target
+
+
+def _python(project_dir: Path | None = None) -> str:
+    """The project's own interpreter if it has one, else the one running JARVIS.
+    Never pythonw.exe: that is what the shortcut starts, and it has no output."""
+    if project_dir is not None:
+        for rel in ("Scripts/python.exe", "bin/python"):
+            exe = project_dir / ".venv" / rel
+            if exe.exists():
+                return str(exe)
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").exists():
+        exe = exe.with_name("python.exe")
+    return str(exe)
 
 
 def _strip_fences(text: str) -> str:
@@ -227,7 +282,7 @@ Code for {file_path}:"""
         response = model.generate_content(prompt)
         code = _strip_fences(response.text)
 
-        full_path = project_dir / file_path
+        full_path = _inside(project_dir, file_path)
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(code, encoding="utf-8")
 
@@ -240,35 +295,30 @@ Code for {file_path}:"""
         raise
 
 def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
+    """Install into the project's .venv, creating it on first use."""
     if not dependencies:
         return "No external dependencies."
-
-    to_install = []
-    for dep in dependencies:
-        pkg_name = re.split(r"[>=<!]", dep)[0].strip()
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "show", pkg_name],
-            capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            to_install.append(dep)
-        else:
-            print(f"[DevAgent] ✓ Already installed: {pkg_name}")
-
-    if not to_install:
-        return f"All dependencies already installed: {', '.join(dependencies)}"
-
-    print(f"[DevAgent] 📦 Installing: {to_install}")
     try:
+        if not (project_dir / ".venv").exists():
+            print("[DevAgent] 📦 Creating the project's environment")
+            made = subprocess.run(
+                [_python(), "-m", "venv", str(project_dir / ".venv")],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=180,
+            )
+            if made.returncode != 0:
+                return f"Could not create the environment: {made.stderr[-200:]}"
+        print(f"[DevAgent] 📦 Installing: {dependencies}")
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install"] + to_install,
+            [_python(project_dir), "-m", "pip", "install", "--no-input",
+             "--disable-pip-version-check", *dependencies],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
-            timeout=120, cwd=str(project_dir)
+            timeout=300, cwd=str(project_dir)
         )
         if result.returncode == 0:
-            return f"Installed: {', '.join(to_install)}"
-        return f"Install warning (non-fatal): {result.stderr[:200]}"
+            return f"Installed: {', '.join(dependencies)}"
+        return f"Install warning (non-fatal): {result.stderr[-200:]}"
     except subprocess.TimeoutExpired:
         return "Dependency install timed out (non-fatal)."
     except Exception as e:
@@ -299,8 +349,10 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
         parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = sys.executable
+        if parts[0].lower() in ("python", "python3", "py"):
+            parts[0] = _python(project_dir)
+        elif parts[0].lower() in ("pip", "pip3"):
+            return "Run error: packages are installed separately, not by the run command."
 
         result = subprocess.run(
             parts,
@@ -328,27 +380,14 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     except Exception as e:
         return f"Run error: {e}"
 
-def _try_auto_install(error_output: str, project_dir: Path) -> bool:
-    """If there is a ModuleNotFoundError, tries to auto-install the missing package."""
-    pattern = re.compile(
-        r"No module named ['\"]([a-zA-Z0-9_\-\.]+)['\"]", re.IGNORECASE
-    )
-    match = pattern.search(error_output)
+def _missing_package(error_output: str) -> str:
+    """The package a ModuleNotFoundError is asking for, or ''."""
+    match = re.search(r"No module named ['\"]([a-zA-Z0-9_\-\.]+)['\"]",
+                      error_output, re.IGNORECASE)
     if not match:
-        return False
-
-    pkg = match.group(1).replace("_", "-").split(".")[0]
-    print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", pkg],
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=60, cwd=str(project_dir)
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+        return ""
+    found = _clean_packages([match.group(1).replace("_", "-").split(".")[0]])
+    return found[0] if found else ""
 
 def _fix_files(
     error_output: str,
@@ -425,7 +464,7 @@ Fixed code for {fix_path}:"""
             response = model.generate_content(prompt)
             fixed = _strip_fences(response.text)
 
-            full_path = project_dir / fix_path
+            full_path = _inside(project_dir, fix_path)
             full_path.parent.mkdir(parents=True, exist_ok=True)
             full_path.write_text(fixed, encoding="utf-8")
 
@@ -518,67 +557,95 @@ def _build_project(
         if speak: speak(msg)
         return msg
 
-    if dependencies:
-        install_result = _install_dependencies(dependencies, project_dir)
-        log(install_result)
-
     _open_vscode(project_dir)
 
-    last_output   = ""
-    auto_installs = 0  
+    job = {
+        "name": proj_name, "dir": project_dir, "command": run_command,
+        "packages": _clean_packages(dependencies), "installed": False,
+        "attempt": 1, "timeout": timeout, "codes": file_codes, "files": files,
+        "description": description, "language": language, "entry": entry_point,
+    }
+    return (f"The files of '{proj_name}' are written in {project_dir} and open in "
+            f"the editor. NOTHING has been installed or run yet. "
+            + _ask_to_run(job, speak, log))
 
-    for attempt in range(1, MAX_FIX_ATTEMPTS + 1):
+
+def _ask_to_run(job: dict, speak, log) -> str:
+    """Park everything that executes code behind the button."""
+    packages = ", ".join(job["packages"]) or "nenhum"
+    return confirm.request(
+        key="dev_agent",
+        title=f"Rodar o projeto '{job['name']}'",
+        detail=(f"Comando: {job['command'][:90]}. Instala: {packages[:110]}. "
+                f"É código escrito pela IA; dá para ler antes em {job['dir'].name}."),
+        run=lambda: _run_and_fix(job, speak, log),
+        seconds=CONFIRM_SECONDS,
+    )
+
+
+def _run_and_fix(job: dict, speak, log) -> str:
+    """Install, run, and repair until it works. Only ever called by the button."""
+    project_dir, proj_name = job["dir"], job["name"]
+
+    def finish(msg: str) -> str:
+        if speak: speak(msg)
+        return msg
+
+    if job["packages"] and not job["installed"]:
+        log(_install_dependencies(job["packages"], project_dir))
+        job["installed"] = True
+
+    last_output = ""
+    while True:
+        attempt = job["attempt"]
         log(f"Running project (attempt {attempt}/{MAX_FIX_ATTEMPTS})...")
-        last_output = _run_project(run_command, project_dir, timeout)
+        last_output = _run_project(job["command"], project_dir, job["timeout"])
         log(f"Output preview: {last_output[:150]}")
 
-        if not _has_error(last_output, run_command):
-            msg = (
+        if not _has_error(last_output, job["command"]):
+            return finish(
                 f"Project '{proj_name}' is working, sir. "
                 f"Built in {attempt} attempt{'s' if attempt > 1 else ''}. "
-                f"Saved to: {project_dir}"
-            )
-            if speak: speak(msg)
-            return f"{msg}\n\nOutput:\n{last_output}"
+                f"Saved to: {project_dir}")
 
-        if attempt == MAX_FIX_ATTEMPTS:
+        if attempt >= MAX_FIX_ATTEMPTS:
             break
 
         error_type = _classify_error(last_output)
-        if error_type == "dependency_error" and auto_installs < 3:
-            installed = _try_auto_install(last_output, project_dir)
-            if installed:
-                auto_installs += 1
-                log("Missing dependency installed, retrying...")
-                time.sleep(1)
-                continue
+        missing    = _missing_package(last_output) if error_type == "dependency_error" else ""
+        if missing and _package_name(missing) not in map(_package_name, job["packages"]):
+            # Not on the list the user said yes to. Same button, new list.
+            job["packages"].append(missing)
+            job["installed"] = False
+            answer = _ask_to_run(job, speak, log)
+            if speak:
+                speak(f"The project needs one more package, {missing}. {answer}")
+            return f"'{proj_name}' needs the package {missing}; asked again."
 
         log(f"Fixing errors (type: {error_type})...")
+        job["attempt"] += 1
         try:
             updated = _fix_files(
                 error_output=last_output,
-                project_description=description,
-                all_files=files,
-                file_codes=file_codes,
-                language=language,
+                project_description=job["description"],
+                all_files=job["files"],
+                file_codes=job["codes"],
+                language=job["language"],
                 project_dir=project_dir,
-                entry_point=entry_point,
+                entry_point=job["entry"],
             )
-            file_codes.update(updated)
+            job["codes"].update(updated)
             time.sleep(1)
         except RateLimitError:
-            msg = "Rate limit reached during fix. Project saved, check it manually in VSCode."
-            if speak: speak(msg)
-            return msg
+            return finish("Rate limit reached during fix. Project saved, check it "
+                          "manually in VSCode.")
         except Exception as e:
             log(f"Fix step failed: {e}")
 
-    msg = (
+    return finish(
         f"I couldn't fully fix '{proj_name}' after {MAX_FIX_ATTEMPTS} attempts, sir. "
-        f"Project is saved at {project_dir} — open it in VSCode and check manually."
-    )
-    if speak: speak(msg)
-    return f"{msg}\n\nLast error:\n{last_output[:600]}"
+        f"Project is saved at {project_dir} — open it in VSCode and check manually. "
+        f"Last error: {last_output[-200:]}")
 
 
 def dev_agent(
@@ -610,7 +677,7 @@ def dev_agent(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "dev_agent",
-    "description": "Builds complete multi-file projects from scratch: plans, writes files, installs deps, opens VSCode, runs and fixes errors.",
+    "description": "Builds complete multi-file projects from scratch: plans, writes files, opens VSCode, then asks the user to confirm on screen before installing packages and running it.",
     "parameters": {
         "type": "OBJECT",
         "properties": {

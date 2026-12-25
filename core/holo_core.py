@@ -42,7 +42,11 @@ from PyQt6.QtGui import (
 )
 
 _BUSY = ("THINKING", "PROCESSING")
-_BOOT_SECONDS = 1.6
+_BOOT_SECONDS = 2.8
+
+# Em que segundo da abertura cada parte começa a se montar.
+_STAGE = {"dial": 0.0, "rings": 0.35, "gyro": 0.8, "mesh": 1.15, "bars": 1.55, "name": 1.8}
+_STAGE_SECONDS = 0.95
 
 
 def _mix(a: QColor, b: QColor, k: float) -> QColor:
@@ -124,7 +128,7 @@ class HoloCore:
         # Integrado, não calculado do relógio: mudar a velocidade de um ângulo
         # absoluto faria os anéis pularem a cada troca de estado.
         self._spin += dt * (0.35 if muted else 1.0 + 2.2 * self._energy)
-        self._boot = min(1.0, self._boot + dt / _BOOT_SECONDS)
+        self._boot = min(_BOOT_SECONDS, self._boot + dt)
         key = (state, speaking, muted)
         if key != self._last_state:
             if self._last_state is not None:
@@ -133,6 +137,22 @@ class HoloCore:
         self._pulse = max(0.0, self._pulse - dt * 1.5)
         for i in (0, 1):
             self._load[i] += (self._load_target[i] - self._load[i]) * min(1.0, dt * 2.5)
+
+    def skip_boot(self) -> None:
+        """Já montado, sem a abertura."""
+        self._boot = _BOOT_SECONDS
+
+    @property
+    def booting(self) -> bool:
+        return self._boot < _BOOT_SECONDS
+
+    def _stage(self, name: str) -> float:
+        """0 antes da vez desta parte, 1 depois de montada."""
+        if self._boot >= _BOOT_SECONDS:
+            return 1.0
+        k = (self._boot - _STAGE[name]) / _STAGE_SECONDS
+        k = 0.0 if k < 0.0 else 1.0 if k > 1.0 else k
+        return 1.0 - (1.0 - k) ** 3
 
     # ── camada parada ─────────────────────────────────────────────────────────
 
@@ -147,6 +167,11 @@ class HoloCore:
             self._bg = self._make_background(W, H, cx, cy, r, main, bg, dpr)
             self._bg_key = key
         p.drawPixmap(0, 0, self._bg)
+        dial = self._stage("dial")
+        if dial < 1.0:  # só nos primeiros segundos: surge do escuro
+            veil = QColor(bg)
+            veil.setAlpha(int(255 * (1.0 - dial)))
+            p.fillRect(QRectF(0, 0, W, H), veil)
 
     def _make_background(self, W, H, cx, cy, r, main, bg, dpr) -> QPixmap:
         pm = QPixmap(max(1, round(W * dpr)), max(1, round(H * dpr)))
@@ -273,10 +298,17 @@ class HoloCore:
         # estado e nas barras; tingir tudo de verde a cada pausa cansava.
         hot = acc if (speaking or busy or muted) else _mix(main, QColor("#ffffff"), 0.55)
         base = _mix(bg, main, 0.09)  # o disco por baixo, para misturar as cores
-        boot = 1.0 - (1.0 - self._boot) ** 3
+        boot = self._stage("rings")
 
         def ink(col: QColor, k: float) -> QColor:
-            return _mix(base, col, k * boot)
+            return _mix(base, col, k)
+
+        def stage(part: str) -> float:
+            """Passa para a próxima parte. Na abertura ela entra por opacidade;
+            depois disso é 1 e o desenho volta ao caminho opaco, o rápido."""
+            k = self._stage(part)
+            p.setOpacity(k)
+            return k
 
         flat = Qt.PenCapStyle.FlatCap
 
@@ -288,7 +320,7 @@ class HoloCore:
                             max(8, int(r * 0.62)), p.device().devicePixelRatioF())
         p.setOpacity(boot * min(1.0, 0.45 + 0.12 * math.sin(t * 1.3) + 0.55 * amp))
         p.drawPixmap(QPointF(cx - int(r * 0.62), cy - int(r * 0.62)), halo)
-        p.setOpacity(1.0)
+        p.setOpacity(boot)
         p.setBrush(Qt.BrushStyle.NoBrush)
 
         # 2. Medidores
@@ -320,6 +352,7 @@ class HoloCore:
         dirs = np.stack([np.cos(a), np.sin(a)], 1) * r
         self._lines(p, QPen(ink(main, 0.34), 1), cx, cy, dirs * 0.690, dirs * 0.715)
 
+        boot = stage("gyro")
         # 4. Giroscópio: três círculos em 3D, a metade da frente mais clara
         for i, (rr, wid) in enumerate(((0.600, 1.8), (0.555, 1.3), (0.510, 1.3))):
             rot = _rotation(1.05 + i * 0.9 + spin * (0.21, -0.16, 0.12)[i],
@@ -339,6 +372,7 @@ class HoloCore:
             p.drawPoint(QPointF(cx + q[0], cy + q[1]))
 
         # 5. A voz, em barras
+        stage("bars")
         wave = 0.5 + 0.5 * np.sin(t * 5.0 + self._bar_phase)
         idle = 0.010 + 0.006 * np.sin(t * 1.4 + self._bar_phase)
         size = (idle + amp * 0.115 * (0.25 + 0.75 * wave))[:, None]
@@ -348,6 +382,7 @@ class HoloCore:
                     cx, cy, at * 0.350, at * (0.350 + size))
 
         # 6. A malha
+        boot = stage("mesh")
         pts = self._points
         push = 1.0 + 0.025 * np.sin(t * 1.1 + pts[:, 1] * 3.0)
         if live:
@@ -367,6 +402,7 @@ class HoloCore:
         p.drawPoints(QPolygonF([QPointF(cx + x, cy + y) for x, y in xy[depth > 0.25].tolist()]))
 
         # 7. Onda ao trocar de estado
+        stage("name")
         if self._pulse > 0.02:
             rr = 0.36 + (1.0 - self._pulse) * 0.62
             p.setPen(QPen(ink(hot, self._pulse * 0.8), max(1.5, r * 0.010)))
@@ -394,6 +430,7 @@ class HoloCore:
                 p.drawText(box.translated(ox, oy), Qt.AlignmentFlag.AlignCenter, name)
             p.setPen(ink(QColor("#ffffff"), 0.92))
             p.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+        p.setOpacity(1.0)
 
     @staticmethod
     def _lines(p: QPainter, pen: QPen, cx: float, cy: float, a, b) -> None:

@@ -33,13 +33,12 @@ O RISCO, SEM ENFEITE
 
 from __future__ import annotations
 
-import ctypes
 import io
 import re
 import sys
 import time
 
-from core import confirm, gemini
+from core import confirm, gemini, keys
 from core.lazyimport import LazyModule, installed
 from core.outcome import ask, done, failed, unverified
 
@@ -267,123 +266,12 @@ def _mask(args: dict) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Digitação
-# ─────────────────────────────────────────────────────────────────────────────
-#
-# pyautogui.write() só conhece ASCII e PULA o resto sem avisar: "ação" vira
-# "ao" e a chamada devolve sucesso. Em teclado ABNT2, ' " ~ ^ ` são teclas
-# mortas e também saem errado. Só o que é seguro vai por ali.
-
-_PLAIN_RE = re.compile(r"[A-Za-z0-9 .,\-]+")
-
-
-class _KeyInput(ctypes.Structure):
-    _fields_ = [
-        ("vk", ctypes.c_uint16),
-        ("scan", ctypes.c_uint16),
-        ("flags", ctypes.c_uint32),
-        ("time", ctypes.c_uint32),
-        ("extra", ctypes.c_size_t),
-    ]
-
-
-class _MouseInput(ctypes.Structure):  # só para o union ter o tamanho certo
-    _fields_ = [
-        ("dx", ctypes.c_int32),
-        ("dy", ctypes.c_int32),
-        ("data", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("time", ctypes.c_uint32),
-        ("extra", ctypes.c_size_t),
-    ]
-
-
-class _InputUnion(ctypes.Union):
-    _fields_ = [("ki", _KeyInput), ("mi", _MouseInput)]
-
-
-class _Input(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_uint32), ("u", _InputUnion)]
-
-
-def _unicode_events(text: str) -> list[_Input]:
-    """Um par aperta/solta por unidade UTF-16 (emoji usa duas)."""
-    events = []
-    data = text.encode("utf-16-le")
-    for i in range(0, len(data), 2):
-        unit = int.from_bytes(data[i : i + 2], "little")
-        for flags in (0x0004, 0x0004 | 0x0002):  # UNICODE, UNICODE | KEYUP
-            event = _Input(type=1)  # INPUT_KEYBOARD
-            event.u.ki = _KeyInput(0, unit, flags, 0, 0)
-            events.append(event)
-    return events
-
-
-def _type_unicode_windows(text: str) -> tuple[bool, str]:
-    for start in range(0, len(text), 20):
-        pyautogui.failSafeCheck()
-        events = _unicode_events(text[start : start + 20])
-        array = (_Input * len(events))(*events)
-        sent = ctypes.windll.user32.SendInput(
-            len(events), array, ctypes.sizeof(_Input)
-        )
-        if sent != len(events):
-            return False, "o Windows bloqueou a digitação nessa janela"
-        time.sleep(0.02)
-    return True, ""
-
-
-def _type_clipboard(text: str) -> tuple[bool, str]:
-    if not installed("pyperclip"):
-        return False, "digitar acentos aqui exige o pacote pyperclip"
-    import pyperclip
-
-    previous = pyperclip.paste()
-    pyperclip.copy(text)
-    try:
-        time.sleep(0.1)
-        pyautogui.hotkey("command" if sys.platform == "darwin" else "ctrl", "v")
-        time.sleep(0.3)
-    finally:
-        pyperclip.copy(previous)
-    return True, ""
-
-
-def _type_text(text: str) -> tuple[bool, str]:
-    lines = text.replace("\r\n", "\n").split("\n")
-    for i, line in enumerate(lines):
-        if i:
-            pyautogui.press("enter")
-        if not line:
-            continue
-        if _PLAIN_RE.fullmatch(line):
-            pyautogui.write(line, interval=0.02)
-            continue
-        if sys.platform == "win32":
-            ok, why = _type_unicode_windows(line)
-        else:
-            ok, why = _type_clipboard(line)
-        if not ok:
-            return False, why
-    return True, ""
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 #  Execução de UM passo
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 class _Aborted(Exception):
     """O usuário jogou o mouse no canto. A tarefa acaba, não só o passo."""
-
-
-def _scroll_units(direction: str, amount: int) -> int:
-    """Positivo sobe, negativo desce. No Windows a unidade crua é 1/120 de um
-    clique da roda, então pedir 3 sem converter praticamente não move nada."""
-    amount = max(1, min(50, abs(amount)))
-    if sys.platform == "win32":
-        amount *= 120
-    return amount if direction == "up" else -amount
 
 
 def _execute(action: str, d: dict) -> tuple[bool, str]:
@@ -400,16 +288,16 @@ def _execute(action: str, d: dict) -> tuple[bool, str]:
             text = str(d.get("text", ""))
             if not text:
                 return False, "texto vazio"
-            return _type_text(text)
+            return keys.type_text(text)
         elif action == "key":
             combo = str(d.get("combo", "")).strip()
-            keys = [k.strip() for k in combo.split("+") if k.strip()]
-            if not keys:
+            chord = [k.strip() for k in combo.split("+") if k.strip()]
+            if not chord:
                 return False, "combo vazio"
-            pyautogui.hotkey(*keys)
+            pyautogui.hotkey(*chord)
         elif action == "scroll":
             pyautogui.scroll(
-                _scroll_units(str(d.get("direction", "down")), int(d.get("amount", 3)))
+                keys.scroll_units(str(d.get("direction", "down")), int(d.get("amount", 3)))
             )
         elif action == "wait":
             secs = float(d.get("seconds", 1.0))

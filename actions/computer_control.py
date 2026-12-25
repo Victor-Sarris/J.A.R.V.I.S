@@ -15,7 +15,7 @@ import time
 import random
 from pathlib import Path
 
-from core import appidentity, outcome
+from core import appidentity, keys, outcome
 from core.lazyimport import LazyModule, installed
 
 # pyautogui and pyperclip are imported on first USE, not at launch — see
@@ -173,10 +173,12 @@ def _user_profile() -> dict:
         pass
     return {}
 
-def _type(text: str, interval: float = 0.03) -> str:
+def _type(text: str) -> str:
     _require_pyautogui()
     time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
+    ok, why = keys.type_text(text)
+    if not ok:
+        return outcome.failed("computer_control", why)
     return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
@@ -193,7 +195,9 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
         pyautogui.hotkey(paste_key, "v")
         return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
 
-    pyautogui.typewrite(text, interval=0.04)
+    ok, why = keys.type_text(text)
+    if not ok:
+        return outcome.failed("computer_control", why)
     return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
@@ -221,7 +225,7 @@ def _press(key: str) -> str:
 def _scroll(direction: str = "down", amount: int = 3) -> str:
     _require_pyautogui()
     vertical   = direction in ("up", "down")
-    clicks     = amount if direction in ("up", "right") else -amount
+    clicks     = keys.scroll_units(direction, amount)
     pyautogui.scroll(clicks) if vertical else pyautogui.hscroll(clicks)
     return f"Scrolled {direction} ×{amount}"
 
@@ -594,8 +598,8 @@ def computer_control(
 
         if action == "hotkey":
             raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
-            return _hotkey(*keys)
+            chord = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
+            return _hotkey(*chord)
 
         if action == "press":
             return _press(params.get("key", "enter"))
@@ -738,7 +742,7 @@ TOOL = {
             },
             "amount": {
                 "type": "INTEGER",
-                "description": "Scroll amount (default: 3)"
+                "description": "Mouse wheel clicks, 1-50. 3 is about half a screen (default: 3)"
             },
             "seconds": {
                 "type": "NUMBER",
