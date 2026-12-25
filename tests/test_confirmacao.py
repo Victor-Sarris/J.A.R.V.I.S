@@ -178,7 +178,8 @@ def test_blender_espera_e_avisa_do_que_e_estranho(screen, tmp_path, monkeypatch)
 
     ran = []
     monkeypatch.setattr(b, "_find_blender", lambda: "blender")
-    monkeypatch.setattr(b, "_build", lambda *a: ran.append(a) or "ok")
+    monkeypatch.setattr(b, "_version", lambda exe: "4.5.1")
+    monkeypatch.setattr(b, "_build", lambda *a: (ran.append(a) or "ok", ""))
     monkeypatch.setattr(b.gemini, "text", lambda *a, **k: "import bpy, os\nimport subprocess")
     b.run({"description": "um cubo"})
     assert ran == [] and "subprocess" in screen.shown[0][1]

@@ -33,12 +33,11 @@ O RISCO, SEM ENFEITE
 
 from __future__ import annotations
 
-import io
 import re
 import sys
 import time
 
-from core import confirm, gemini, keys
+from core import confirm, gemini, keys, screen_grab
 from core.lazyimport import LazyModule, installed
 from core.outcome import ask, done, failed, unverified
 
@@ -151,25 +150,18 @@ def _to_click_coords(x: int, y: int) -> tuple[int, int]:
 
 
 def _screenshot() -> tuple[bytes, tuple[int, int]]:
-    """PNG de todos os monitores + (largura, altura) em pixels físicos."""
+    """Imagem de todos os monitores + (largura, altura) em pixels físicos."""
     global _geometry
     import mss
-    from PIL import Image
 
     with mss.mss() as sct:
         # Medido a cada captura: ligar um monitor no meio muda a conta.
         _geometry = _measure(sct.monitors)
-        raw = sct.grab(sct.monitors[0])
-        img = Image.frombytes("RGB", raw.size, raw.rgb)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return buf.getvalue(), img.size
+        img = screen_grab.grab(sct, sct.monitors[0])
+    return screen_grab.encode(img), img.size
 
 
-def _to_part(png: bytes):
-    from google.genai import types as gtypes
-
-    return gtypes.Part.from_bytes(data=png, mime_type="image/png")
+_to_part = screen_grab.to_part
 
 
 def _cursor_pos() -> str:

@@ -27,7 +27,7 @@ import unicodedata
 from pathlib import Path
 
 from core import history, toolbox
-from core.outcome import ask, done, failed, unverified
+from core.outcome import ask, done, failed, untrusted, unverified, unwrap
 
 if getattr(sys, "frozen", False):
     _BASE = Path(sys.executable).parent
@@ -179,7 +179,7 @@ def _line(step: dict) -> str:
 
 
 def _run_steps(name: str, steps: list[dict], player) -> str:
-    problems, waiting = [], []
+    problems, waiting, brought = [], [], []
     for i, step in enumerate(steps, 1):
         tool, args = step.get("tool"), dict(step.get("args") or {})
         if tool == "wait":
@@ -195,6 +195,9 @@ def _run_steps(name: str, steps: list[dict], player) -> str:
             result = f"status=failed reason={type(e).__name__}"
         history.record(tool, args, result, time.monotonic() - began, via=name)
         status = history._status(result)
+        if "<<<UNTRUSTED" in result:
+            # Um passo que lê ("lê meus e-mails") traz algo para ser contado.
+            brought.append(untrusted(tool, unwrap(result)[:3000]))
         if status == history.WAIT:
             waiting.append(_line(step))
         elif status != history.OK:
@@ -206,12 +209,16 @@ def _run_steps(name: str, steps: list[dict], player) -> str:
     }
     if problems:
         return unverified("routines", f"{len(problems)} passo(s) com problema: "
-                          + " | ".join(problems), **facts)
+                          + " | ".join(problems), **facts) + _with(brought)
     result = done("routines", **facts)
     if waiting:
         result += (" -- [CONFIRMATION_PENDING] Some steps wait for the button on the "
                    "user's screen or phone. Say so in one short sentence.")
-    return result
+    return result + _with(brought)
+
+
+def _with(brought: list[str]) -> str:
+    return "\n" + "\n".join(brought) if brought else ""
 
 
 def run(parameters: dict, player=None, session_memory=None) -> str:

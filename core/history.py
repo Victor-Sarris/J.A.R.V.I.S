@@ -51,9 +51,13 @@ _LABELS = {
     "screen_reader": "Ler a tela",
     "obsidian": "Obsidian",
     "phone": "Celular",
+    "email": "E-mail",
     "routines": "Rotina",
     "smart_home": "Casa",
     "focus_mode": "Modo foco",
+    "network_info": "Estado da rede",
+    "network_scanner": "Aparelhos na rede",
+    "pc_location": "Localização",
     "youtube_video": "YouTube",
     "video_player": "Vídeo",
     "weather_report": "Clima",
@@ -65,12 +69,11 @@ _LABELS = {
 
 
 def _status(result: str) -> str:
-    text = str(result or "").strip()
+    # O que veio de fora (um e-mail, uma página) não diz se a ação deu certo.
+    text = str(result or "").split("<<<UNTRUSTED", 1)[0].strip()
     head = text[:160].lower()
     if "[confirmation_pending]" in text.lower() or "status=ask" in head:
         return WAIT
-    if head.startswith("<<<untrusted"):
-        return OK  # trouxe conteúdo; o que está escrito nele não é o resultado
     if head.startswith("status="):
         word = head[7:].split(" ", 1)[0]
         return {"failed": FAIL, "unverified": UNSURE}.get(word, OK)

@@ -18,6 +18,7 @@ import base64
 import hashlib
 import re
 import secrets
+import shutil
 import socket
 import string
 import threading
@@ -898,6 +899,28 @@ class DashboardServer:
             asyncio.run_coroutine_threadsafe(
                 self.broadcast({"type": "notice", "text": body}), self._loop)
         pushed, errors = self._phones.push(title, body, self._contact())
+        return {"pushed": pushed, "open_pages": pages, "errors": errors}
+
+    def share_file(self, path: Path) -> dict:
+        """Put a file from this computer in front of the phones, the same way an
+        upload shows up. -> what notify() returns."""
+        size = path.stat().st_size
+        if size > MAX_UPLOAD_MB * 1024 * 1024:
+            raise ValueError(f"passa de {MAX_UPLOAD_MB} MB")
+        if path.resolve().parent == self._uploads_dir.resolve():
+            dest = path
+        else:
+            dest, n = self._uploads_dir / path.name, 1
+            while dest.exists():
+                dest = self._uploads_dir / f"{path.stem}_{n}{path.suffix}"
+                n += 1
+            shutil.copyfile(path, dest)
+        pages = len(self._clients)
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(self.broadcast(
+                {"type": "file_received", "name": dest.name, "size": size}), self._loop)
+        pushed, errors = self._phones.push(
+            "Arquivo do PC", dest.name, self._contact())
         return {"pushed": pushed, "open_pages": pages, "errors": errors}
 
     def disconnect_phones(self) -> int:

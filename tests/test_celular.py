@@ -205,6 +205,22 @@ def test_conversa(phone):
     assert d._command_queue.get_nowait() == "abre o spotify"
 
 
+def test_arquivo_do_pc_aparece_e_baixa(phone, tmp_path):
+    d = phone.server
+    d._uploads_dir = tmp_path / "enviados"
+    d._uploads_dir.mkdir()
+    (tmp_path / "Relatório final.pdf").write_bytes(b"conteudo")
+    with phone.websocket_connect(f"/ws?token={phone.token}") as ws:
+        assert ws.receive_json()["type"] == "hello"
+        assert d.share_file(tmp_path / "Relatório final.pdf")["errors"] == []
+        while (message := ws.receive_json())["type"] != "file_received":
+            pass
+    assert message["name"] == "Relatório final.pdf"
+    got = phone.get(f"/uploads/{message['name']}?token={phone.token}")
+    assert got.content == b"conteudo"
+    assert phone.get(f"/uploads/{message['name']}?token=x").status_code == 401
+
+
 def test_ouvir_no_celular(phone):
     d = phone.server
 

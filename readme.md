@@ -640,11 +640,21 @@ Ele é mantido apenas em memória, deliberadamente: salvá-lo em disco faria com
 | --- | --- |
 | "modo trabalho", "boa noite" | Roda a rotina. As duas vêm prontas; ficam em `config/routines.json`. |
 | "cria a rotina academia: abre o Spotify e põe o volume em 60" | Cria. "Coloca o VS Code no modo trabalho" muda uma que existe. |
-| "acende a luz da sala", "deixa o quarto em 30%" | Home Assistant ou aparelhos Tuya na rede local. Configure em **⚙ → CASA**. |
+| "acende a luz da sala", "deixa o quarto em 30%" | Home Assistant ou aparelhos Tuya na rede local. Configure em **⚙ → CONFIGURAÇÕES DO PLUGIN → CASA**. |
 | "anota isso: ligar pro João" | Vai para *Anotações rápidas* no seu cofre do Obsidian. Só acrescenta, nunca reescreve; "desfaz" tira. |
+| "modo foco por 25 minutos", "quanto falta?", "mais 10 minutos", "4 pomodoros" | Fecha os apps que distraem, baixa o volume e avisa no fim. Só fecha programa pelo nome dele, nunca pelo título da janela. |
+| "quem está no meu Wi-Fi?", "esse 192.168.0.20 é a TV" | Lista os aparelhos, marca os que nunca tinham aparecido e guarda os nomes. |
+| "por que a internet caiu?" | Diz onde parou: Wi-Fi ou cabo, roteador, operadora ou DNS. |
+| "copia o texto desse erro" | Lê a tela e põe o texto na área de transferência. |
+| "estou em Sobral", "que distância até Recife?" | Localização pelo nome da cidade. A distância é em linha reta. |
+| "modela uma nave", "agora deixa ela azul" | Cria no Blender, conserta o próprio script se der erro e muda o último modelo sem apagar o anterior. |
+| "manda o boleto.pdf pro meu celular" | O arquivo aparece no painel do celular. Chaves e memória do JARVIS nunca vão. |
+| "tem e-mail novo?", "lê o segundo", "o que a escola mandou essa semana?" | Lê o Gmail sem abrir o navegador. Só lê: não envia, não apaga e não marca como lido. |
 | "o que você fez hoje?", "o que falhou?" | Lê o histórico, que também está em **🎛 → HISTÓRICO DE AÇÕES**. |
 
 O JARVIS só diz que uma luz acendeu depois de ler o estado dela de volta. Destrancar porta e abrir portão esperam o botão de confirmar, e rodar código escrito pela IA também.
+
+**E-mail:** precisa de uma *senha de app* do Google, que só existe com a verificação em duas etapas ligada. Crie em `myaccount.google.com/apppasswords` e cole em **⚙ → CONFIGURAÇÕES DO PLUGIN → E-MAIL**. Nunca use a senha da sua conta. No Windows ela fica cifrada, e você a cancela na mesma página quando quiser. O texto dos e-mails lidos vai para o Gemini: na cota gratuita, o Google pode usar esse conteúdo para melhorar os produtos dele.
 
 **Mini-Jarvis:** ao minimizar a janela, um núcleo pequeno fica no canto da tela. Arraste para mover, clique para abrir. Fica laranja quando há algo esperando sua resposta. Ele e os sons da interface se desligam em **🎛**.
 
@@ -828,6 +838,7 @@ Tudo permanece na sua máquina. Não há servidor do MARK, nenhuma telemetria e 
 | O que o assistente lembra sobre você                        | `memory/long_term.json` | Exclua o arquivo para fazê-lo esquecer tudo.                                                                                    |
 | O que ele fez no computador                                 | `memory/action_history.jsonl` | As últimas ações, sem senhas. Limpe em **🎛 → HISTÓRICO DE AÇÕES**.                                                        |
 | Rotinas, celulares pareados e chaves dos aparelhos Tuya     | `config/`               | `routines.json`, `phone_devices.json` e `tuya_devices.json`.                                                                    |
+| Aparelhos vistos na sua rede e localização fixada           | `config/`               | `network_devices.json` e `pc_location.json`.                                                                                    |
 
 Todos estão listados no `.gitignore`, então um fork ou um pull request não pode vazá-los por acidente. **Se você já fez commit do `config/api_keys.json` em algum lugar público, revogue essa chave** em [aistudio.google.com](https://aistudio.google.com/app/apikey) e gere uma nova — remover o arquivo em um commit posterior não o remove do histórico.
 

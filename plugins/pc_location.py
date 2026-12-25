@@ -15,9 +15,18 @@ real" só significa algo em laptop. As três fontes, em ordem de prioridade:
             que o Maps do Windows usa, então se o Maps te localiza, isto
             também localiza.
 
-  IP        ipapi.co. ~25 km. Funciona em qualquer SO, sem permissão,
-            mas mente se você usa VPN (diz o país do servidor) e erra
-            na cidade quando o provedor usa NAT grande.
+            Exige o pacote winrt (não vem no requirements): a mensagem de
+            erro diz qual. Sem ele, cai para o IP.
+
+  IP        ipapi.co, e ipwho.is se o primeiro falhar. ~25 km. Funciona em
+            qualquer SO, sem permissão, mas mente se você usa VPN (diz o
+            país do servidor) e erra na cidade quando o provedor usa NAT
+            grande.
+
+LUGAR PELO NOME
+    "Estou em Sobral" ou "quanto dá daqui até Recife?" não precisam de
+    coordenadas: o nome vira coordenada no geocoding do Open-Meteo (nível de
+    cidade, sem chave). Antes o modelo tinha de inventar latitude e longitude.
 
 MACOS E LINUX NÃO TÊM NATIVO AQUI
     CoreLocation no macOS exige um app bundle assinado com
@@ -39,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -46,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from core.outcome import done, failed, started
+from core.outcome import ask, done, failed, started
 
 if getattr(sys, "frozen", False):
     _BASE = Path(sys.executable).parent
@@ -55,7 +65,7 @@ else:
 
 _CONFIG = _BASE / "config" / "pc_location.json"
 
-_FRESH = {"manual": 86_400, "windows": 30, "ip": 300}  # segundos
+_FRESH = {"windows": 30, "ip": 300}  # segundos; a manual é um arquivo, lido na hora
 _POLL = {"manual": 3_600, "windows": 15, "ip": 300}
 
 _WATCH_DEFAULT_MIN = 30
@@ -70,10 +80,11 @@ PLUGIN = {
         "Retorna a localização DESTE computador: cidade, coordenadas, "
         "precisão e fonte (manual, windows ou ip). Use quando o usuário "
         "perguntar 'onde eu estou?', 'em que cidade estou?', 'que horas "
-        "são aqui?', 'que tempo faz aqui?', 'quanto falta pra chegar em "
-        "X?' (com near_lat/near_lon). action='watch' acompanha mudanças "
-        "(útil em laptop, inútil em desktop). action='set_manual' fixa "
-        "a localização no config. NÃO use para localização de celular "
+        "são aqui?', 'que tempo faz aqui?', 'que distância até X?' (com "
+        "near_name, ou near_lat/near_lon; é em linha reta). action='watch' "
+        "acompanha mudanças (útil em laptop, inútil em desktop). "
+        "action='set_manual' fixa a localização no config ('estou em "
+        "Fortaleza': só manual_name basta). NÃO use para localização de celular "
         "nem para rastrear outra pessoa."
     ),
     "parameters": {
@@ -97,15 +108,18 @@ PLUGIN = {
             },
             "manual_lat": {
                 "type": "NUMBER",
-                "description": "Latitude (para set_manual).",
+                "description": "Latitude (para set_manual), só se o usuário informar.",
             },
             "manual_lon": {
                 "type": "NUMBER",
-                "description": "Longitude (para set_manual).",
+                "description": "Longitude (para set_manual), só se o usuário informar.",
             },
             "manual_name": {
                 "type": "STRING",
-                "description": "Rótulo do local (para set_manual).",
+                "description": (
+                    "Local (para set_manual). Sem coordenadas, a cidade, com o "
+                    "estado ou país se souber: 'Sobral, Ceará'."
+                ),
             },
             "duration_minutes": {
                 "type": "INTEGER",
@@ -116,7 +130,7 @@ PLUGIN = {
                 "description": f"Distância mínima para avisar (padrão {_WATCH_DEFAULT_THRESHOLD_M}).",
             },
         },
-        "required": ["action"],
+        "required": [],
     },
     "behavior": "BLOCKING",
     "tier": "extra",
@@ -136,11 +150,11 @@ def _store(loc: dict) -> None:
         _last_known = dict(loc)
 
 
-def _cached(fresh_s: float) -> Optional[dict]:
+def _cached() -> Optional[dict]:
     with _cache_lock:
         if _last_known is None:
             return None
-        if time.time() - _last_known.get("at", 0) > fresh_s:
+        if time.time() - _last_known["at"] > _FRESH.get(_last_known["source"], 0):
             return None
         return dict(_last_known)
 
@@ -157,10 +171,72 @@ def _load_config() -> dict:
 
 def _save_config(data: dict) -> None:
     _CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    _CONFIG.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = _CONFIG.with_name(_CONFIG.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, _CONFIG)
 
 
 # ─── Fontes ──────────────────────────────────────────────────────────────────
+
+
+def _number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _coordinates(lat, lon) -> tuple[float, float] | None:
+    lat, lon = _number(lat), _number(lon)
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+        return None
+    return lat, lon
+
+
+def _geocode(name: str) -> tuple[list[dict], str]:
+    """(lugares com esse nome, o mais provável primeiro; motivo da falha)."""
+    import requests
+
+    # A busca quer "cidade, estado ou país"; mais que isso não acha nada.
+    parts = [p.strip() for p in name.split(",") if p.strip()]
+    query = ", ".join((parts[0], parts[-1])) if len(parts) > 1 else name
+    for wanted in dict.fromkeys((query, parts[0] if parts else name)):
+        try:
+            r = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": wanted, "count": 5, "language": "pt"}, timeout=8)
+            r.raise_for_status()
+            found = r.json().get("results") or []
+        except Exception as e:
+            return [], f"não consegui procurar o lugar ({type(e).__name__})"
+        places = [
+            {"lat": spot[0], "lon": spot[1], "city": str(p.get("name") or "")[:80],
+             "region": str(p.get("admin1") or "")[:80],
+             "country": str(p.get("country") or "")[:80],
+             "timezone": str(p.get("timezone") or "")[:64],
+             "people": _number(p.get("population")) or 0}
+            for p in found if (spot := _coordinates(p.get("latitude"), p.get("longitude")))
+        ]
+        if places:
+            return places, ""
+    return [], f"não achei nenhum lugar chamado '{name[:60]}'"
+
+
+def _place(p: dict) -> str:
+    return ", ".join(x for x in (p["city"], p["region"], p["country"]) if x)
+
+
+def _choose(places: list[dict], asked: str) -> dict | None:
+    """O lugar certo, ou None se houver dois igualmente prováveis."""
+    first = places[0]
+    if "," in asked:
+        return first
+    same = [p for p in places[1:] if p["city"].lower() == first["city"].lower()
+            and p["region"] != first["region"]]
+    if any(p["people"] * 4 > first["people"] for p in same):
+        return None
+    return first
 
 
 def _source_manual() -> tuple[bool, "dict | str"]:
@@ -180,7 +256,7 @@ def _source_manual() -> tuple[bool, "dict | str"]:
         "country": str(cfg.get("country") or "")[:80],
         "timezone": str(cfg.get("timezone") or "")[:64],
         "name": str(cfg.get("name") or "")[:80],
-        "accuracy_km": 0.0,
+        "accuracy_km": _number(cfg.get("accuracy_km")) or 0.0,
         "source": "manual",
         "at": time.time(),
     }
@@ -204,7 +280,9 @@ def _source_windows() -> tuple[bool, "dict | str"]:
             access = await locator.request_access_async()
         except Exception as e:
             raise RuntimeError(f"request_access falhou: {e}")
-        if "ALLOWED" not in str(access).upper():
+        # ALLOWED vale 1. É um IntEnum: str() dele dá "1", e comparar o texto com
+        # "ALLOWED" recusava até quem tinha dado a permissão.
+        if int(access) != 1:
             raise PermissionError(
                 "Serviços de Localização bloqueados. Habilite em "
                 "Configurações → Privacidade e segurança → Localização."
@@ -241,47 +319,82 @@ def _source_windows() -> tuple[bool, "dict | str"]:
     }
 
 
+def _ipapi() -> dict:
+    d = _get_json("https://ipapi.co/json/")
+    return {**d, "country": d.get("country_name") or d.get("country")}
+
+
+def _ipwhois() -> dict:
+    d = _get_json("https://ipwho.is/")
+    if d.get("success") is False:
+        raise ValueError("recusado")
+    return {**d, "timezone": (d.get("timezone") or {}).get("id")}
+
+
+def _get_json(url: str) -> dict:
+    import requests
+
+    r = requests.get(url, timeout=6, headers={"User-Agent": "JARVIS-pc_location/1.0"})
+    r.raise_for_status()
+    return r.json()
+
+
 def _source_ip() -> tuple[bool, "dict | str"]:
-    try:
-        import requests
-
-        r = requests.get(
-            "https://ipapi.co/json/",
-            timeout=8,
-            headers={"User-Agent": "JARVIS-pc_location/1.0"},
-        )
-        r.raise_for_status()
-        d = r.json()
-    except Exception as e:
-        return False, f"consulta de IP falhou: {type(e).__name__}: {e}"
-
-    try:
+    errors = []
+    for service in (_ipapi, _ipwhois):  # o primeiro tem limite diário
+        try:
+            d = service()
+            spot = _coordinates(d.get("latitude"), d.get("longitude"))
+            if spot is None:
+                raise ValueError("sem coordenadas")
+        except Exception as e:
+            errors.append(f"{service.__name__.strip('_')}: {type(e).__name__}")
+            continue
         return True, {
-            "lat": float(d["latitude"]),
-            "lon": float(d["longitude"]),
+            "lat": spot[0],
+            "lon": spot[1],
             "city": str(d.get("city") or "")[:80],
             "region": str(d.get("region") or "")[:80],
-            "country": str(d.get("country_name") or d.get("country") or "")[:80],
+            "country": str(d.get("country") or "")[:80],
             "timezone": str(d.get("timezone") or "")[:64],
             "name": "",
             "accuracy_km": 25.0,
             "source": "ip",
             "at": time.time(),
         }
-    except (KeyError, TypeError, ValueError):
-        return False, "resposta do serviço de IP em formato inesperado"
+    return False, "consulta de IP falhou: " + ", ".join(errors)
 
 
-def _fetch() -> tuple[bool, "dict | str"]:
+def _name_the_city(loc: dict) -> dict:
+    """O Windows dá coordenadas sem dizer a cidade. O IP diz a cidade: se os dois
+    concordam, junta. Se o IP está longe (VPN), ele não serve."""
+    ok, by_ip = _source_ip()
+    if ok and _haversine_m(loc["lat"], loc["lon"], by_ip["lat"], by_ip["lon"]) < 40_000:
+        return {**loc, **{k: by_ip[k] for k in ("city", "region", "country", "timezone")}}
+    return loc
+
+
+def _fetch(with_city: bool = True) -> tuple[bool, "dict | str"]:
     """Melhor fonte disponível: manual > windows > ip."""
     errors: list[str] = []
     for fn in (_source_manual, _source_windows, _source_ip):
         ok, data = fn()
         if ok:
+            if with_city and data["source"] == "windows":
+                data = _name_the_city(data)
             _store(data)
             return True, data
         errors.append(data)
     return False, "; ".join(errors)
+
+
+def _where() -> tuple[bool, "dict | str"]:
+    """Onde estamos, sem consultar de novo o que acabou de ser consultado."""
+    ok, data = _source_manual()
+    if ok:
+        return True, data
+    recent = _cached()
+    return (True, recent) if recent else _fetch()
 
 
 # ─── Util ───────────────────────────────────────────────────────────────────
@@ -345,9 +458,11 @@ def _watch_loop(
             _safe_say(player, "Acompanhamento de localização encerrado.")
             break
 
-        ok, data = _fetch()
+        ok, data = _fetch(with_city=False)
         if ok:
-            if last_pos is None:
+            # A fonte trocou no meio (o Windows falhou e veio o IP): a diferença
+            # entre as duas não é o computador andando.
+            if last_pos is None or last_pos["source"] != data["source"]:
                 last_pos = data
                 last_notify_at = time.monotonic()
             else:
@@ -355,7 +470,9 @@ def _watch_loop(
                     last_pos["lat"], last_pos["lon"], data["lat"], data["lon"]
                 )
                 since = time.monotonic() - last_notify_at
-                if dist >= threshold_m and since >= cooldown_s:
+                # Menos que a margem de erro das duas leituras não é movimento.
+                margin = 1000 * (last_pos["accuracy_km"] + data["accuracy_km"])
+                if dist >= max(threshold_m, margin) and since >= cooldown_s:
                     label = (
                         data.get("city") or f"({data['lat']:.4f}, {data['lon']:.4f})"
                     )
@@ -377,41 +494,29 @@ def _watch_loop(
 def run(parameters: dict, player=None, session_memory=None) -> str:
     global _watch_thread, _watch_stop
 
-    action = str(parameters.get("action", "")).strip().lower()
-    if not action:
-        return failed(
-            "pc_location", "sem ação — current, watch, stop, set_manual, clear_manual?"
-        )
+    action = str(parameters.get("action") or "current").strip().lower()
 
     if action == "current":
-        # Manual é estável — cache 24h. Windows/IP têm TTL curto.
-        cached = None
-        for src in ("manual", "windows", "ip"):
-            with _cache_lock:
-                if _last_known and _last_known.get("source") == src:
-                    cached = _cached(_FRESH.get(src, 60))
-                    if cached:
-                        break
-        if cached is None:
-            ok, data = _fetch()
-            if not ok:
-                return failed("pc_location", data)
-            cached = data
+        ok, cached = _where()
+        if not ok:
+            return failed("pc_location", cached)
 
         facts = _fmt(cached)
+        facts["pc_clock"] = datetime.now().strftime("%H:%M")
 
-        near_lat, near_lon = parameters.get("near_lat"), parameters.get("near_lon")
-        if near_lat is not None and near_lon is not None:
-            try:
-                d = _haversine_m(
-                    cached["lat"], cached["lon"], float(near_lat), float(near_lon)
-                )
-                facts["distance_m"] = round(d)
-                facts["distance_km"] = round(d / 1000.0, 2)
-                if parameters.get("near_name"):
-                    facts["near"] = str(parameters["near_name"])[:80]
-            except (TypeError, ValueError):
-                pass
+        near = _coordinates(parameters.get("near_lat"), parameters.get("near_lon"))
+        near_name = " ".join(str(parameters.get("near_name") or "").split())[:80]
+        if near is None and near_name:
+            places, why = _geocode(near_name)
+            if not places:
+                return failed("pc_location", why, **facts)
+            near, near_name = (places[0]["lat"], places[0]["lon"]), _place(places[0])
+        if near is not None:
+            d = _haversine_m(cached["lat"], cached["lon"], *near)
+            facts["distance_m"] = round(d)
+            facts["distance_km"] = round(d / 1000.0, 2)
+            facts["distance_is"] = "linha reta, não o caminho pela estrada"
+            facts["near"] = near_name or None
 
         if player:
             try:
@@ -427,26 +532,32 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         return done("pc_location", **facts)
 
     if action == "set_manual":
-        try:
-            lat = float(parameters["manual_lat"])
-            lon = float(parameters["manual_lon"])
-        except (KeyError, TypeError, ValueError):
-            return failed(
-                "pc_location",
-                "set_manual precisa de manual_lat e manual_lon numéricos.",
-            )
+        name = " ".join(str(parameters.get("manual_name") or "").split())[:80]
+        given = (parameters.get("manual_lat"), parameters.get("manual_lon"))
+        spot = _coordinates(*given)
+        if spot is not None:
+            # A região, o país e o fuso do lugar anterior não são os deste.
+            place = {"lat": spot[0], "lon": spot[1], "city": name, "region": "",
+                     "country": "", "timezone": "", "accuracy_km": 0.0}
+        elif any(v is not None for v in given):
+            return failed("pc_location", "essas coordenadas não são válidas")
+        elif not name:
+            return ask("pc_location", "em que cidade este computador está?")
+        else:
+            places, why = _geocode(name)
+            if not places:
+                return failed("pc_location", why)
+            chosen = _choose(places, name)
+            if chosen is None:
+                return ask("pc_location", "há mais de um lugar com esse nome; qual deles?",
+                           options="; ".join(map(_place, places)))
+            place = {**chosen, "accuracy_km": 10.0}
+            place.pop("people")
 
         cfg = _load_config()
-        cfg.update(
-            {
-                "manual": True,
-                "lat": lat,
-                "lon": lon,
-                "name": str(parameters.get("manual_name") or "")[:80],
-                "city": str(parameters.get("manual_name") or "")[:80],
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+        cfg.update(place)
+        cfg.update(manual=True, name=name,
+                   updated_at=datetime.now(timezone.utc).isoformat())
         try:
             _save_config(cfg)
         except Exception as e:
@@ -455,9 +566,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         return done(
             "pc_location",
             action="set_manual",
-            lat=lat,
-            lon=lon,
-            name=cfg["name"] or None,
+            lat=round(cfg["lat"], 5),
+            lon=round(cfg["lon"], 5),
+            place=_place(cfg) or None,
             note="config salvo; localização manual passa a ser a fonte primária",
         )
 
