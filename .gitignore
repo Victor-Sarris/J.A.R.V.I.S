@@ -22,7 +22,16 @@ memory/long_term.json
 memory/long_term.json.*
 memory/*.db
 config/pc_location.json
+config/pc_location.json.tmp
+config/network_devices.json
+config/network_devices.json.tmp
 config/phone_devices.json
+config/api_keys.damaged.json
+config/api_keys.json.tmp
+config/routines.json
+config/routines.json.tmp
+config/tuya_devices.json
+memory/action_history.jsonl*
 config/phone_devices.json.tmp
 _backup/
 
@@ -55,4 +64,5 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+output/
 config/api_keys.json

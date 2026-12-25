@@ -3,8 +3,8 @@ dashboard/phones.py — os celulares pareados e as notificações para eles.
 
 O QUE FICA NO DISCO
     config/phone_devices.json guarda, por celular, o HASH do token de pareamento
-    (o token em si fica só no aparelho), o nome, e o endereço de push. Mais a
-    chave que assina as notificações. É o que deixa o celular reconectar depois
+    (o token em si fica só no aparelho), o nome, o endereço de push e a chave
+    pública com que ele confirma ações (dashboard/passkey.py). Mais a chave que assina as notificações. É o que deixa o celular reconectar depois
     de reiniciar o JARVIS. O arquivo está no .gitignore.
 
     Só vai para o disco quem pareou por HTTPS. No Wi-Fi sem HTTPS o token passa
@@ -165,7 +165,7 @@ class PhoneBook:
         self._path = path
         self._lock = threading.RLock()
         self._vapid = ""
-        # hash do token -> {name, created, seen, keep, push}
+        # hash do token -> {name, created, seen, keep, push, passkey}
         self._devices: dict[str, dict] = {}
         self._load()
 
@@ -183,6 +183,7 @@ class PhoneBook:
                         "seen": float(entry["seen"]),
                         "keep": True,
                         "push": clean_subscription(entry.get("push")),
+                        "passkey": entry.get("passkey") or None,
                     }
             self._vapid = str(data.get("vapid") or "")
         except FileNotFoundError:
@@ -195,7 +196,7 @@ class PhoneBook:
         data = {
             "vapid": self._vapid,
             "devices": [
-                {"id": k, **{f: d[f] for f in ("name", "created", "seen", "push")}}
+                {"id": k, **{f: d[f] for f in ("name", "created", "seen", "push", "passkey")}}
                 for k, d in self._devices.items()
                 if d["keep"]
             ],
@@ -224,6 +225,7 @@ class PhoneBook:
             device = self._id(token)
             self._devices[device] = {
                 "name": name, "created": now, "seen": now, "keep": keep, "push": None,
+                "passkey": None,
             }
             self._save()
         return token, device
@@ -250,6 +252,26 @@ class PhoneBook:
     def names(self) -> dict[str, str]:
         with self._lock:
             return {k: d["name"] for k, d in self._devices.items()}
+
+    def passkey(self, device: str) -> dict | None:
+        with self._lock:
+            entry = self._devices.get(device)
+            return dict(entry["passkey"]) if entry and entry["passkey"] else None
+
+    def set_passkey(self, device: str, passkey: dict | None) -> bool:
+        """Só para quem pareou por HTTPS: os outros somem ao fechar o JARVIS."""
+        with self._lock:
+            entry = self._devices.get(device)
+            if entry is None or not entry["keep"]:
+                return False
+            entry["passkey"] = passkey
+            self._save()
+            return True
+
+    def confirmers(self) -> list[str]:
+        """Os aparelhos que podem confirmar uma ação."""
+        with self._lock:
+            return [k for k, d in self._devices.items() if d["passkey"]]
 
     # ── notificações ─────────────────────────────────────────────────────────
 

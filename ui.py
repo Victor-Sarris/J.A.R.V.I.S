@@ -28,6 +28,7 @@ os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QLineF,
     QMimeData,
     QObject,
@@ -597,9 +598,67 @@ class HudCanvas(QWidget):
         self._base_scale = 1.0  # slow "breathing" target; amp is added per-frame
         self._base_halo = 55.0
 
+        # A abertura: o que foi carregado, linha por linha, enquanto o núcleo se
+        # monta. Os números são lidos do disco numa thread; nada espera por ela.
+        self._boot_at = time.monotonic()
+        self._boot_lines: list[tuple[str, str]] | None = [
+            ("NÚCLEO HOLOGRÁFICO", "OK")]
+        threading.Thread(target=self._read_boot_facts, daemon=True,
+                         name="boot-facts").start()
+
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._tmr.start(16)
+
+    def _read_boot_facts(self) -> None:
+        root = Path(__file__).resolve().parent
+
+        def memory():
+            from memory.memory_manager import all_entries_for_ui
+            return f"{len(all_entries_for_ui())} FATOS"
+
+        def plugins():
+            return str(sum(1 for f in (root / "plugins").glob("*.py")
+                           if not f.name.startswith("_")))
+
+        def phones():
+            data = json.loads((CONFIG_DIR / "phone_devices.json").read_text("utf-8"))
+            return f"{len(data['devices'])} PAREADO(S)"
+
+        for label, read in (("MEMÓRIA", memory), ("PLUGINS", plugins),
+                            ("CELULAR", phones)):
+            try:
+                value = read()
+            except FileNotFoundError:
+                value = "NENHUM"
+            except Exception:
+                value = "—"
+            lines = self._boot_lines
+            if lines is None:
+                return
+            lines.append((label, value))
+
+    def _paint_boot(self, p: QPainter, W: int, H: int) -> None:
+        age = time.monotonic() - self._boot_at
+        if age > 4.6:
+            self._boot_lines = None  # acabou; daqui em diante não custa nada
+            return
+        fade = 1.0 if age < 3.8 else max(0.0, (4.6 - age) / 0.8)
+        p.setFont(QFont(UI_FONT, 7, QFont.Weight.Bold))
+        x, y = 26, H - 42
+        for i, (label, value) in enumerate(reversed(self._boot_lines)):
+            order = len(self._boot_lines) - 1 - i
+            shown = min(1.0, max(0.0, (age - 0.5 - order * 0.45) / 0.3))
+            if not shown:
+                continue
+            a = int(255 * fade * shown)
+            row = QRectF(x, y - i * 17, W - 2 * x, 15)
+            label = f"▸ {label}  "
+            p.setPen(qcol(C.TEXT_DIM, a))
+            p.drawText(row, Qt.AlignmentFlag.AlignLeft, label)
+            p.setPen(qcol(C.PRI, a))
+            row.translate(p.fontMetrics().horizontalAdvance(label), 0)
+            p.drawText(row, Qt.AlignmentFlag.AlignLeft, value)
 
     def glance(self, dx: float, dy: float, hold: float = 1.1) -> None:
         """Ask the avatar to look somewhere for a moment (see HoloAvatar.glance)."""
@@ -832,7 +891,8 @@ class HudCanvas(QWidget):
         # so a sleeping HUD stops pinning a CPU core. The visuals stay smooth
         # either way because the animation state keeps stepping at 60 Hz.
         self._paint_tick = (self._paint_tick + 1) % 6
-        active = self.speaking or amp > 0.02 or self.state in ("THINKING", "PROCESSING")
+        active = (self.speaking or amp > 0.02 or self.state in ("THINKING", "PROCESSING")
+                  or self._boot_lines is not None)
         if _blinked or (
             self._paint_tick % 2 == 0 if active else self._paint_tick % 3 == 0
         ):
@@ -1186,6 +1246,9 @@ class HudCanvas(QWidget):
                     cl = qcol(C.BORDER_B)
             # espelhada no meio: cresce para cima e para baixo
             p.fillRect(QRectF(wx0 + i * bw, wy + 12 - hgt / 2, bw - 3, hgt), cl)
+
+        if self._boot_lines is not None:
+            self._paint_boot(p, W, H)
 
         p.end()  # end deterministically so the backing store never flushes an active painter
 
@@ -3130,6 +3193,103 @@ class MemoryOverlay(_HudOverlay):
         QTimer.singleShot(0, self._rebuild)
 
 
+class HistoryOverlay(_HudOverlay):
+    """O que o JARVIS fez, quando, e se deu certo (core/history.py).
+
+    Uma lista só, num widget de texto: quinhentas linhas de botões e rótulos
+    levariam um segundo para montar, e aqui não há nada para clicar nelas."""
+
+    _OW, _OH = 580, 470
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            HistoryOverlay {{
+                background: rgba(0, 6, 10, 246);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 3px;
+            }}
+        """)
+        self.setFixedSize(self._OW, self._OH)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(8)
+
+        hdr = QLabel("🕘  HISTÓRICO DE AÇÕES")
+        hdr.setFont(QFont(UI_FONT, 12, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        lay.addWidget(hdr)
+
+        self._view = QTextEdit()
+        self._view.setReadOnly(True)
+        self._view.setFont(QFont(UI_FONT, 9))
+        self._view.setStyleSheet(f"""
+            QTextEdit {{ background: {C.PANEL}; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 2px; padding: 8px; }}
+            QScrollBar:vertical {{ background: {C.BG}; width: 8px; border: none; }}
+            QScrollBar::handle:vertical {{ background: {C.BORDER_B};
+                border-radius: 2px; min-height: 20px; }}
+        """)
+        lay.addWidget(self._view, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for text, slot in (("LIMPAR HISTÓRICO", self._clear), ("FECHAR", self.hide)):
+            b = QPushButton(text)
+            b.setFixedHeight(30)
+            b.setFont(QFont(UI_FONT, 9))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"""
+                QPushButton {{ background: transparent; color: {C.TEXT_MED};
+                    border: 1px solid {C.BORDER}; border-radius: 2px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        lay.addLayout(row)
+        self._fill()
+
+    def _fill(self) -> None:
+        from html import escape
+
+        from core import history
+
+        look = {
+            history.OK: ("✓", C.GREEN), history.WAIT: ("…", C.ACC2),
+            history.UNSURE: ("?", C.ACC2), history.FAIL: ("✕", C.RED),
+        }
+        out, day = [], ""
+        for e in history.entries(200):
+            when = time.localtime(e["at"])
+            today = time.strftime("%d/%m/%Y", when)
+            if today != day:
+                day = today
+                out.append(f'<p style="color:{C.PRI_DIM}; margin:8px 0 2px 0;"><b>{day}</b></p>')
+            mark, colour = look.get(e.get("status"), ("·", C.TEXT_DIM))
+            extra = [escape(str(e[k])) for k in ("detail",) if e.get(k)]
+            if e.get("via"):
+                extra.insert(0, f"rotina {escape(str(e['via']))}")
+            if e.get("seconds"):
+                extra.append(f"{e['seconds']:.0f} s")
+            out.append(
+                f'<p style="margin:2px 0;"><span style="color:{C.TEXT_DIM};">'
+                f'{time.strftime("%H:%M", when)}</span> '
+                f'<span style="color:{colour};"><b>{mark}</b></span> '
+                f'{escape(str(e.get("what", "")))}'
+                + (f' <span style="color:{C.TEXT_DIM};">— {" · ".join(extra)}</span>'
+                   if extra else "") + "</p>")
+        self._view.setHtml("".join(out) or
+                           f'<p style="color:{C.TEXT_MED};">Nada registrado ainda. '
+                           "As próximas ações aparecem aqui.</p>")
+
+    def _clear(self) -> None:
+        from core import history
+
+        history.clear()
+        self._fill()
+
+
 class _ScrollSafeCombo(QComboBox):
     """A dropdown that does not change when you scroll past it.
 
@@ -5020,6 +5180,7 @@ class MainWindow(QMainWindow):
         self.on_audio_device_change = (
             None  # callable: () -> None — reopen audio streams
         )
+        self._mini = None  # core.mini_hud.MiniHud, built the first time it is needed
         self._confirm_overlay = None  # live ConfirmBanner, if one is on screen
         self.get_plugins = None  # callable: () -> list[dict], set by JarvisLive
         self.get_plugin_settings = (
@@ -6449,6 +6610,18 @@ class MainWindow(QMainWindow):
         self._hud_btn.clicked.connect(self._toggle_hud_style)
         self._refresh_hud_btn()
 
+        self._mini_btn = _row(QPushButton())
+        self._mini_btn.clicked.connect(self._toggle_mini)
+        self._mini_btn.setToolTip(
+            "O núcleo pequeno, flutuando num canto enquanto a janela está minimizada."
+        )
+        self._sfx_btn = _row(QPushButton())
+        self._sfx_btn.clicked.connect(self._toggle_sounds)
+        self._refresh_extra_btns()
+
+        hist_btn = _row(QPushButton("🕘  HISTÓRICO DE AÇÕES"), self._BTN_DIM)
+        hist_btn.clicked.connect(self._open_history)
+
         w.adjustSize()
         return w
 
@@ -7410,6 +7583,96 @@ class MainWindow(QMainWindow):
             )
         )
 
+    def _refresh_extra_btns(self):
+        from memory.config_manager import get_mini_enabled, get_sounds_enabled
+
+        for btn, on, label in (
+            (self._mini_btn, get_mini_enabled(), "◍  MINI-JARVIS AO MINIMIZAR"),
+            (self._sfx_btn, get_sounds_enabled(), "♪  SONS DA INTERFACE"),
+        ):
+            colour, border = (C.PRI, C.BORDER_A) if on else (C.TEXT_DIM, C.BORDER)
+            btn.setText(f"{label}: {'ON' if on else 'OFF'}")
+            btn.setStyleSheet(f"""
+                QPushButton {{ background: {C.PANEL2 if on else 'transparent'};
+                    color: {colour}; border: 1px solid {border}; border-radius: 2px;
+                    text-align: left; padding: 0 8px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}""")
+
+    def _toggle_mini(self):
+        from memory.config_manager import get_mini_enabled, save_mini_enabled
+
+        save_mini_enabled(not get_mini_enabled())
+        self._refresh_extra_btns()
+
+    def _toggle_sounds(self):
+        from memory.config_manager import get_sounds_enabled, save_sounds_enabled
+
+        save_sounds_enabled(not get_sounds_enabled())
+        self._refresh_extra_btns()
+        self._sound("yes")  # responde a si mesmo: ligou, ouve; desligou, não
+
+    @staticmethod
+    def _sound(name: str) -> None:
+        try:
+            from core import sfx
+
+            sfx.play(name)
+        except Exception as e:
+            print(f"[Sfx] unavailable: {e}")
+
+    def _open_history(self):
+        ov = HistoryOverlay(parent=self.centralWidget())
+        self._centre_overlay(ov)
+        self._history_overlay = ov  # keep a reference so it isn't GC'd
+
+    # ── Mini-JARVIS ──────────────────────────────────────────────────────────
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._follow_window_state()
+
+    def _follow_window_state(self) -> None:
+        """O mini aparece quando a janela some e some quando ela volta."""
+        mini = self._mini
+        if not self.isMinimized():
+            if mini is not None:
+                mini.hide()
+            return
+        try:
+            from memory.config_manager import get_mini_enabled
+
+            if not get_mini_enabled():
+                return
+            if mini is None:
+                from core.mini_hud import MiniHud
+
+                mini = self._mini = MiniHud(
+                    self.hud, lambda: qcol(C.BG), self._restore_window,
+                    self._toggle_mute, lambda: self._confirm_overlay is not None,
+                    lambda: f"QMenu {{ background: {C.PANEL}; color: {C.TEXT}; "
+                            f"border: 1px solid {C.BORDER_B}; padding: 4px; }}"
+                            f"QMenu::item {{ padding: 6px 18px; }}"
+                            f"QMenu::item:selected {{ background: {C.PRI_GHO}; }}")
+            mini.appear()
+        except Exception as e:
+            print(f"[Mini] unavailable: {e}")
+
+    def _restore_window(self) -> None:
+        # Volta como estava: maximizada ou em tela cheia continua assim.
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        if self._mini is not None:
+            self._mini.hide()
+        super().closeEvent(event)
+
     def _toggle_hud_style(self):
         """Next centrepiece: face, holographic core, black hole. They all stay
         in memory, so the change is instant and switching back costs nothing."""
@@ -7639,7 +7902,10 @@ class MainWindow(QMainWindow):
             data["user_name"] = user_name.strip()
             if ui_color:
                 data["ui_color"] = ui_color.strip().lower()
-            API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+            from memory.config_manager import _patch_config
+
+            _patch_config(**{k: data[k] for k in
+                             ("assistant_name", "user_name", "ui_color") if k in data})
             self._log.append_log(f"SYS: Identity updated — {display}")
             if color_changed:
                 self._log.append_log(f"SYS: UI colour applied — {ui_color}")
@@ -7727,6 +7993,7 @@ class MainWindow(QMainWindow):
         ov.answered.connect(self._on_confirm_answered)
         self._centre_overlay(ov)
         self._confirm_overlay = ov
+        self._sound("ask")
 
     def _hide_confirm_banner(self):
         ov = getattr(self, "_confirm_overlay", None)
@@ -7740,6 +8007,8 @@ class MainWindow(QMainWindow):
         # shut the machine down, and a live widget mid-callback is not where you
         # want to be when that happens.
         self._hide_confirm_banner()
+        if accepted:
+            self._sound("yes")
         try:
             from core.confirm import resolve
 
@@ -7896,10 +8165,11 @@ class MainWindow(QMainWindow):
 
     def _on_setup_done(self, key: str, os_name: str):
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        API_FILE.write_text(
-            json.dumps({"gemini_api_key": key, "os_system": os_name}, indent=4),
-            encoding="utf-8",
-        )
+        # Só estas duas: esta tela também aparece quando a chave deixa de valer,
+        # e trocar a chave não é motivo para perder o resto das configurações.
+        from memory.config_manager import _patch_config
+
+        _patch_config(gemini_api_key=key, os_system=os_name)
         self._ready = True
         if self._overlay:
             self._overlay.hide()
@@ -7932,6 +8202,7 @@ class JarvisUI:
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
         self._win.show()
+        self._win._sound("boot")
 
     @property
     def muted(self) -> bool:

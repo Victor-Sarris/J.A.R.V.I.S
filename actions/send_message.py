@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from core import outcome
+from core import keys, outcome
 from core.lazyimport import LazyModule, installed
 
 # Imported on first USE, not at launch — see core/lazyimport.py. PAUSE is 0.06
@@ -55,7 +55,9 @@ def _paste_text(text: str) -> None:
         pyautogui.hotkey(*paste_hotkey)
         time.sleep(0.1)
     else:
-        pyautogui.write(text, interval=0.03)
+        ok, why = keys.type_text(text)
+        if not ok:
+            raise RuntimeError(why)
 
 
 def _clear_and_paste(text: str) -> None:

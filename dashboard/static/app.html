@@ -61,6 +61,18 @@
     @media (max-width: 420px) { .enc-badge.on { display: none !important; } .logo { letter-spacing: 4px; } }
     .enc-badge.on  { display: block; background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.25); color: var(--green); }
     .enc-badge.off { display: block; background: rgba(255,100,100,0.08); border: 1px solid rgba(255,100,100,0.2); color: #f87171; }
+    #listen { flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); color: var(--text); width: 40px; height: 40px; border-radius: 12px; font-size: 17px; line-height: 1; cursor: pointer; }
+    #listen.on { background: var(--gdim); border-color: rgba(34,197,94,0.45); }
+
+    /* ── CONFIRMAR ── */
+    #ask { flex-shrink: 0; display: none; padding: 16px; border-bottom: 1px solid rgba(255,107,0,0.5); background: #1a0d05; }
+    #ask.open { display: block; }
+    #ask b { display: block; font-size: 15px; color: #ffb27a; }
+    #ask p { margin: 6px 0 12px; font-size: 13px; line-height: 1.5; color: #c9b7a8; overflow-wrap: anywhere; }
+    #ask .row { display: flex; gap: 10px; }
+    #ask button { flex: 1; min-height: 48px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 14px; font-weight: 700; cursor: pointer; }
+    #ask .yes { background: #ff6b00; border-color: #ff6b00; color: #160800; }
+    #ask button:disabled { opacity: 0.5; }
     #more { flex-shrink: 0; background: var(--surface); border: 1px solid var(--border); color: var(--text); width: 40px; height: 40px; border-radius: 12px; font-size: 18px; line-height: 1; cursor: pointer; }
 
     /* ── MENU ── */
@@ -147,7 +159,7 @@
 
     /* ── TOAST ── */
     #toast {
-      position:fixed; top:calc(66px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%) translateY(-8px);
+      position:fixed; bottom:calc(84px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%) translateY(-8px);
       background:rgba(34,197,94,0.16); border:1px solid rgba(34,197,94,0.4);
       color:var(--green); font-size:12px; font-weight:700; letter-spacing:1px;
       padding:7px 18px; border-radius:99px;
@@ -164,8 +176,16 @@
     <div class="pill" id="pill"><span class="dot"></span><span id="st">Conectando</span></div>
     <div class="enc-badge" id="enc">AES-GCM</div>
     <div class="spacer"></div>
+    <button id="listen" onclick="toggleListen()" aria-pressed="false" aria-label="Ouvir o JARVIS neste celular" title="Ouvir neste celular">🔈</button>
     <button id="more" onclick="toggleMenu()" aria-label="Menu" aria-expanded="false" aria-controls="menu">☰</button>
   </header>
+  <section id="ask" role="alertdialog" aria-labelledby="ask-t" aria-describedby="ask-d">
+    <b id="ask-t"></b><p id="ask-d"></p>
+    <div class="row">
+      <button id="ask-no" onclick="answerAsk(false)">Cancelar</button>
+      <button id="ask-yes" class="yes" onclick="answerAsk(true)">Confirmar</button>
+    </div>
+  </section>
   <section id="menu" aria-label="Menu">
     <div class="media">
       <button onclick="media('prev')" aria-label="Faixa anterior">⏮</button>
@@ -177,6 +197,8 @@
     </div>
     <button class="opt" id="opt-install" onclick="doInstall()" hidden>📲 Instalar como app</button>
     <button class="opt" id="opt-push" onclick="togglePush()" hidden></button>
+    <button class="opt" id="opt-solo" onclick="toggleSolo()"></button>
+    <button class="opt" id="opt-key" onclick="togglePasskey()" hidden></button>
     <button class="opt" onclick="revokeOthers()">🔒 Desconectar os outros aparelhos</button>
     <div class="tip" id="tip"></div>
   </section>
@@ -377,7 +399,9 @@
       if (m.type === 'hello') {
         if (m.boot !== _boot) { _boot = m.boot; _seen = 0; }
         _tries = 0; _said = false;
-        _secureUrl = m.secure_url; _vapid = m.vapid;
+        _secureUrl = m.secure_url; _vapid = m.vapid; _hasKey = m.passkey;
+        showAsk(m.confirm);
+        if (_listenOn) startListen();
         if (m.state) setStatus(m.state); else stTxt.textContent = 'Conectado';
         reportBattery();
         refreshMenu();
@@ -390,6 +414,11 @@
       if (m.type === 'sys')           sys(m.text);
       if (m.type === 'notice')        append('jarvis', m.text);
       if (m.type === 'file_received') _onFileReceived(m);
+      if (m.type === 'confirm')       showAsk(m.request);
+      if (m.type === 'passkey') {
+        _hasKey = m.on; refreshMenu(); showAsk(_ask);
+        toast(m.on ? 'Este celular já pode confirmar ações' : 'Não foi possível ativar');
+      }
     }
 
     function setOffline() {
@@ -416,10 +445,12 @@
     const tip        = document.getElementById('tip');
     const optInstall = document.getElementById('opt-install');
     const optPush    = document.getElementById('opt-push');
+    const optSolo    = document.getElementById('opt-solo');
+    const optKey     = document.getElementById('opt-key');
     const _isIOS     = /iphone|ipad|ipod/i.test(navigator.userAgent)
                        || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
     const _isApp     = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
-    let _secureUrl = '', _vapid = '', _installEvt = null, _sw = null;
+    let _hasKey = false, _secureUrl = '', _vapid = '', _installEvt = null, _sw = null;
 
     function toggleMenu() {
       const open = menu.classList.toggle('open');
@@ -439,6 +470,13 @@
         const on = await _sw.pushManager.getSubscription();
         optPush.textContent = on ? '🔕 Desativar notificações' : '🔔 Ativar notificações';
       }
+      optSolo.textContent = _solo ? '🔇 Voz só no celular, quando ouvindo aqui' : '🔊 Voz no celular e no PC, quando ouvindo aqui';
+      const canKey = !!(window.isSecureContext && window.PublicKeyCredential
+        && AuthenticatorAttestationResponse.prototype.getPublicKey
+        && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false));
+      optKey.hidden = !canKey;
+      optKey.textContent = _hasKey ? '🛡 Parar de confirmar ações por aqui' : '🛡 Confirmar ações por aqui, com a digital';
+
       tip.replaceChildren();
       if (!window.isSecureContext) {
         if (_secureUrl) {
@@ -500,6 +538,191 @@
         body: JSON.stringify({ subscription }),
       });
       return r.json();
+    }
+
+    // ── Confirmar uma ação ────────────────────────────────────────────────────
+    // O aparelho assina o pedido com uma chave que só a digital, o rosto ou o PIN
+    // liberam, e o PC confere. Ver dashboard/passkey.py.
+    const askBox = document.getElementById('ask');
+    const askYes = document.getElementById('ask-yes');
+    let _ask = null, _askTimer = 0;
+
+    function showAsk(req) {
+      clearTimeout(_askTimer);
+      _ask = req || null;
+      askBox.classList.toggle('open', !!_ask);
+      if (!_ask) return;
+      document.getElementById('ask-t').textContent = _ask.title;
+      document.getElementById('ask-d').textContent = _ask.detail
+        + (_hasKey ? '' : ' Para confirmar por aqui, ative no menu ☰. Por enquanto, confirme no PC.');
+      askYes.hidden = !_hasKey;
+      askYes.disabled = false;
+      _askTimer = setTimeout(() => showAsk(null), _ask.seconds * 1000);
+    }
+
+    const _toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const _fromB64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+    async function _post(url, body = {}) {
+      const r = await _authFetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!d.ok) throw new Error(d.error || 'erro no PC');
+      return d;
+    }
+
+    async function answerAsk(accept) {
+      const id = _ask?.id;
+      if (!id) return;
+      askYes.disabled = true;
+      try {
+        const msg = { id, accept };
+        if (accept) {
+          const { challenge, credential } = await _post('/api/confirm/begin', { id });
+          const got = await navigator.credentials.get({ publicKey: {
+            challenge: _fromB64(challenge), userVerification: 'required', timeout: 60000,
+            allowCredentials: [{ type: 'public-key', id: _fromB64(credential) }] } });
+          msg.proof = {
+            id: got.id,
+            clientDataJSON: _toB64(got.response.clientDataJSON),
+            authenticatorData: _toB64(got.response.authenticatorData),
+            signature: _toB64(got.response.signature),
+          };
+        }
+        await _post('/api/confirm', msg);
+        toast(accept ? 'Confirmado' : 'Cancelado');
+        if (_ask?.id === id) showAsk(null);
+      } catch (e) {
+        sys(e.name === 'NotAllowedError' ? 'Confirmação cancelada no celular.' : 'Não deu para responder: ' + e.message);
+        askYes.disabled = false;
+      }
+    }
+
+    async function togglePasskey() {
+      optKey.disabled = true;
+      try {
+        if (_hasKey) {
+          await _post('/api/passkey/remove');
+          _hasKey = false; toast('Este celular não confirma mais ações');
+          return;
+        }
+        const { challenge } = await _post('/api/passkey/begin');
+        const made = await navigator.credentials.create({ publicKey: {
+          challenge: _fromB64(challenge), timeout: 60000,
+          rp: { name: 'JARVIS' },
+          user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'JARVIS', displayName: 'JARVIS' },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required' } } });
+        await _post('/api/passkey/finish', {
+          id: made.id,
+          publicKey: _toB64(made.response.getPublicKey()),
+          authenticatorData: _toB64(made.response.getAuthenticatorData()),
+          clientDataJSON: _toB64(made.response.clientDataJSON),
+        });
+        sys('Agora aperte CONFIRM na tela do PC para liberar este celular.');
+      } catch (e) {
+        sys(e.name === 'NotAllowedError' ? 'Cancelado no celular.' : 'Não deu para ativar: ' + e.message);
+      } finally { optKey.disabled = false; refreshMenu(); }
+    }
+
+    // ── Ouvir o JARVIS neste celular ──────────────────────────────────────────
+    // O PC manda o som no mesmo instante em que toca nele. Aqui cada pedaço é
+    // agendado logo depois do anterior, com uma folga que absorve a oscilação da
+    // rede. O navegador só libera som depois de um toque na página.
+    const listenBtn = document.getElementById('listen');
+    const _CUSHION  = 0.18;
+    let _listenOn = _store('jarvis_listen') === '1', _solo = _store('jarvis_solo') !== '0';
+    let _spkWs = null, _spkCtx = null, _spkNext = 0, _spkNodes = new Set();
+
+    function _store(key, value) {
+      try {
+        if (value === undefined) return localStorage.getItem(key);
+        localStorage.setItem(key, value);
+      } catch { return null; }
+    }
+
+    function _listenLook() {
+      const live = _listenOn && _spkCtx?.state === 'running' && _spkWs?.readyState === 1;
+      listenBtn.classList.toggle('on', !!live);
+      listenBtn.textContent = _listenOn ? '🔊' : '🔈';
+      listenBtn.setAttribute('aria-pressed', _listenOn);
+    }
+
+    async function toggleListen() {
+      _listenOn = !_listenOn;
+      _store('jarvis_listen', _listenOn ? '1' : '0');
+      if (_listenOn) { await startListen(); toast('🔊 Ouvindo neste celular'); }
+      else { stopListen(); toast('🔈 Voz só no PC'); }
+    }
+
+    function toggleSolo() {
+      _solo = !_solo;
+      _store('jarvis_solo', _solo ? '1' : '0');
+      if (_spkWs?.readyState === 1) _spkWs.send(_solo ? 'solo' : 'both');
+      refreshMenu();
+    }
+
+    async function startListen() {
+      _spkCtx = _spkCtx || new AudioContext();
+      if (_spkCtx.state !== 'running') {
+        // Aberto sem toque (recarregou, reconectou): o próximo toque libera.
+        const go = () => _spkCtx?.resume().then(startListen);
+        await Promise.race([_spkCtx.resume(), new Promise(r => setTimeout(r, 300))]);
+        if (_spkCtx.state !== 'running') {
+          document.addEventListener('pointerdown', go, { once: true });
+          sys('Toque na tela para ouvir o JARVIS aqui.');
+          return _listenLook();
+        }
+      }
+      if (_spkWs && _spkWs.readyState < 2) return _listenLook();
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const sock = _spkWs = new WebSocket(
+        `${proto}://${location.host}/ws/speaker?token=${encodeURIComponent(_authToken)}&solo=${_solo ? 1 : 0}`);
+      sock.binaryType = 'arraybuffer';
+      sock.onopen = _listenLook;
+      sock.onmessage = (e) => { typeof e.data === 'string' ? _flushSound() : _playSound(e.data); };
+      // Sem nova tentativa aqui: quem reconecta é o canal principal, e o "hello"
+      // dele chama startListen de novo.
+      sock.onclose = () => {
+        if (_spkWs === sock) { _spkWs = null; _listenLook(); if (_listenOn && ws?.readyState === 1) setTimeout(() => _listenOn && startListen(), 3000); }
+      };
+      _listenLook();
+    }
+
+    function stopListen() {
+      const sock = _spkWs; _spkWs = null;
+      if (sock) sock.close();
+      _flushSound();
+      if (_spkCtx) { _spkCtx.close(); _spkCtx = null; }
+      _listenLook();
+    }
+
+    function _playSound(raw) {
+      if (!_spkCtx || _spkCtx.state !== 'running') return;
+      const pcm = new Int16Array(raw);
+      const buf = _spkCtx.createBuffer(1, pcm.length, 24000);
+      const out = buf.getChannelData(0);
+      for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+      const node = _spkCtx.createBufferSource();
+      node.buffer = buf; node.connect(_spkCtx.destination);
+      const now = _spkCtx.currentTime;
+      if (_spkNext < now + 0.01) _spkNext = now + _CUSHION;
+      node.start(_spkNext);
+      _spkNext += buf.duration;
+      _spkNodes.add(node);
+      node.onended = () => _spkNodes.delete(node);
+    }
+
+    function _flushSound() {
+      for (const n of _spkNodes) { try { n.stop(); } catch {} }
+      _spkNodes.clear(); _spkNext = 0;
+    }
+
+    // Enquanto a voz sai por aqui, o microfone daqui espera: senão o JARVIS
+    // responde a si mesmo.
+    function speakerBusy() {
+      return !!_spkCtx && _spkNodes.size > 0 && _spkCtx.currentTime < _spkNext + 0.2;
     }
 
     async function revokeOthers() {
@@ -714,6 +937,7 @@
     // ── Real-time Voice — PCM16 WebSocket → Gemini Live ──────────────────────
     const micBtn  = document.getElementById('mic-btn');
     let _voiceWs  = null;
+    let _lock     = null;
     let _audioCtx = null;
     let _micStm   = null;
     let _audioNd  = null;
@@ -792,6 +1016,7 @@
           // matches PC mic chunk size, prevents queue flooding on the server.
           let _pbuf = [], _plen = 0;
           nd.port.onmessage = e => {
+            if (speakerBusy()) { _pbuf = []; _plen = 0; return; }
             const chunk = new Int16Array(_f32toPcm16(e.data, rate));
             _pbuf.push(chunk); _plen += chunk.length;
             if (_plen >= 1024) {
@@ -807,7 +1032,7 @@
           // ScriptProcessor fallback (deprecated, still works everywhere)
           const sp = ctx.createScriptProcessor(4096, 1, 1);
           sp.onaudioprocess = e => {
-            if (ws.readyState === 1) ws.send(_f32toPcm16(e.inputBuffer.getChannelData(0), rate));
+            if (ws.readyState === 1 && !speakerBusy()) ws.send(_f32toPcm16(e.inputBuffer.getChannelData(0), rate));
           };
           src.connect(sp); sp.connect(ctx.destination);
           _audioNd = sp;
@@ -817,6 +1042,8 @@
         micBtn.title = micBtn.ariaLabel = 'Parar';
         micBtn.classList.add('recording');
         sys('Pode falar');
+        // Tela apagada derruba a conversa; enquanto o microfone está aberto, não apaga.
+        navigator.wakeLock?.request('screen').then(l => { _lock = l; if (!_voiceWs) _freeLock(); }).catch(() => {});
         toast('🎤 Ouvindo');
       };
 
@@ -828,7 +1055,10 @@
       _micStm   = stream;
     }
 
+    function _freeLock() { _lock?.release().catch(() => {}); _lock = null; }
+
     function _stopVoice() {
+      _freeLock();
       if (_audioNd)  { try { _audioNd.disconnect(); }  catch (_) {}; _audioNd  = null; }
       if (_audioCtx) { try { _audioCtx.close(); }      catch (_) {}; _audioCtx = null; }
       if (_micStm)   { _micStm.getTracks().forEach(t => t.stop()); _micStm = null; }
@@ -840,6 +1070,7 @@
     }
 
     // ── Começa ────────────────────────────────────────────────────────────────
+    _listenLook();
     _setupCrypto();
     connect();
   </script>

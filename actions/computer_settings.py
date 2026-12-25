@@ -23,7 +23,7 @@ def _configure_pyautogui(module) -> None:
 pyautogui = LazyModule("pyautogui", _configure_pyautogui)
 pyperclip = LazyModule("pyperclip")
 
-from core import confirm, outcome
+from core import confirm, keys, outcome
 from core.undo import push_undo
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
@@ -491,7 +491,9 @@ def type_text(text: str, press_enter_after: bool = False):
         time.sleep(0.15)
         paste()
     else:
-        pyautogui.write(str(text), interval=0.03)
+        ok, why = keys.type_text(str(text))
+        if not ok:
+            raise RuntimeError(why)
     if press_enter_after:
         time.sleep(0.1)
         pyautogui.press("enter")

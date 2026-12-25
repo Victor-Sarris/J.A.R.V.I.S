@@ -90,6 +90,7 @@ from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
+from core                      import history, toolbox
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
@@ -157,6 +158,9 @@ def _pcm_level(samples) -> float:
 # Extra time beyond the device's reported output latency before the microphone
 # is trusted again: covers room decay and the speaker's own settling.
 _TAIL_MARGIN = 0.25
+# And how much later a phone playing the voice finishes than these speakers do:
+# the network plus the cushion its page keeps (dashboard/static/app.html).
+_PHONE_LAG = 0.45
 
 # How long a sent turn may go unanswered before the session is presumed dead.
 #
@@ -506,8 +510,10 @@ TOOL_DECLARATIONS = [
                 "query": {
                     "type": "STRING",
                     "description": (
-                        "Keyword to search for — a name, a topic, a category "
-                        "(e.g. 'ayse', 'coffee', 'projects'). "
+                        "3 to 8 words: the topic, synonyms and related words, in "
+                        "English AND in the user's language, because facts are "
+                        "stored in English (e.g. for 'música': 'music band song "
+                        "artist música banda'). For a person, just the name. "
                         "Leave empty to list everything stored."
                     ),
                 },
@@ -696,6 +702,10 @@ class JarvisLive:
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        # Lets a routine call the other tools by name, on the same path.
+        toolbox.bind(self._run_registered, lambda: (
+            self._action_registry.get_tool_declarations()
+            + self._plugin_registry.get_tool_declarations()))
 
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
@@ -969,6 +979,9 @@ class JarvisLive:
             # guard still lets a genuine reply through, so answering instantly
             # still works. Only our own echo is dropped.
             self._tail_until = time.monotonic() + self._out_latency + _TAIL_MARGIN
+            # A phone playing the voice finishes later than these speakers do.
+            if self._dashboard is not None and self._dashboard.speaker_count:
+                self._tail_until += _PHONE_LAG
         if not value:
             # The echo history is deliberately NOT cleared here: the tail above
             # still needs it to recognise our own voice. It is dropped when the
@@ -1059,6 +1072,8 @@ class JarvisLive:
                     break
             if drained:
                 print(f"[JARVIS] ✋ Interrupted — {drained} audio chunks discarded")
+        if self._dashboard is not None:
+            self._dashboard.flush_speaker()
         self.set_speaking(False)
         # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
@@ -1289,7 +1304,32 @@ class JarvisLive:
 
         return out
 
+    def _run_registered(self, name: str, args: dict) -> str:
+        """An action or a plugin, by name. Blocking; for worker threads."""
+        if self._action_registry.has(name):
+            return self._action_registry.run(name, args, {
+                "player": self.ui, "speak": self.speak,
+                "response": None, "session_memory": None}) or "Done."
+        if self._plugin_registry.has(name):
+            return self._plugin_registry.run(name, args, player=self.ui,
+                                             session_memory=None) or "Done."
+        return f"Unknown tool: {name}"
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
+        _began = time.monotonic()
+        response = await self._execute_tool_now(fc)
+        try:
+            # After the answer exists, off the loop: a slow disk must not delay
+            # a word of the conversation.
+            asyncio.get_running_loop().run_in_executor(
+                None, history.record, fc.name, dict(fc.args or {}),
+                str((response.response or {}).get("result", "")),
+                time.monotonic() - _began)
+        except Exception as e:
+            print(f"[History] {e}")
+        return response
+
+    async def _execute_tool_now(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
 
@@ -1908,8 +1948,18 @@ class JarvisLive:
                 except Exception:
                     pass
 
+                # The same sound, at the same moment, to any phone listening.
+                # When the phone asked to be the only one, silence is written
+                # here instead of nothing: this write is what paces the loop,
+                # the mouth and the echo guard.
+                _pcm_out = bytes(batch)
+                if self._dashboard is not None and self._dashboard.speaker_count:
+                    self._dashboard.feed_speaker(_pcm_out)
+                    if self._dashboard.speaker_solo:
+                        _pcm_out = bytes(len(_pcm_out))
+
                 try:
-                    await asyncio.to_thread(stream.write, bytes(batch))
+                    await asyncio.to_thread(stream.write, _pcm_out)
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
         except Exception as e:

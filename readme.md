@@ -357,6 +357,10 @@ Para o primeiro: instale o [Tailscale](https://tailscale.com/download) no PC e n
 
 Para esquecer um celular perdido: "desconecta os celulares", ou o menu ☰ em outro aparelho pareado.
 
+**Ouvir no celular.** O botão 🔈 toca a voz do JARVIS no aparelho. No menu ☰ você escolhe se ela sai só no celular ou nos dois.
+
+**Confirmar pelo celular.** Pedidos perigosos (desligar o PC, rodar código, abrir o portão) aparecem também no celular. Cancelar qualquer aparelho pareado pode. Confirmar exige ligar antes *Confirmar ações por aqui* no menu ☰, aceitar uma vez no PC, e a digital, o rosto ou o PIN do aparelho a cada pedido. Só funciona pelo endereço do Tailscale.
+
 **É HTTP puro na sua rede local, e isso é uma decisão em vez de um descuido.** Este lançamento tentou tornar o TLS obrigatório e foi um erro que vale a pena registrar: o certificado precisa ser autoassinado, porque nenhuma autoridade certificadora atestaria por `192.168.1.108`, e um telefone trata um certificado autoassinado como um ataque. O Chrome exibe uma tela de aviso de página inteira. Um leitor de QR Code que abre links em seu próprio navegador interno costuma mostrar uma página em branco e não oferece nenhum caminho para prosseguir, porque essas visualizações não têm o botão "Avançado" por design.
 
 Um painel que ninguém consegue acessar não é um produto mais seguro do que um que as pessoas conseguem. Portanto, o HTTPS é opcional (opt-in) — `"dashboard_https": true` em `config/api_keys.json`, e o certificado é gerado para você — e tudo o mais que realmente guarda a porta permaneceu:
@@ -630,6 +634,43 @@ Ele é mantido apenas em memória, deliberadamente: salvá-lo em disco faria com
 
 ---
 
+## 🧰 Rotinas, casa, notas e histórico
+
+| Você diz | O que acontece |
+| --- | --- |
+| "modo trabalho", "boa noite" | Roda a rotina. As duas vêm prontas; ficam em `config/routines.json`. |
+| "cria a rotina academia: abre o Spotify e põe o volume em 60" | Cria. "Coloca o VS Code no modo trabalho" muda uma que existe. |
+| "acende a luz da sala", "deixa o quarto em 30%" | Home Assistant ou aparelhos Tuya na rede local. Configure em **⚙ → CONFIGURAÇÕES DO PLUGIN → CASA**. |
+| "anota isso: ligar pro João" | Vai para *Anotações rápidas* no seu cofre do Obsidian. Só acrescenta, nunca reescreve; "desfaz" tira. |
+| "modo foco por 25 minutos", "quanto falta?", "mais 10 minutos", "4 pomodoros" | Fecha os apps que distraem, baixa o volume e avisa no fim. Só fecha programa pelo nome dele, nunca pelo título da janela. |
+| "quem está no meu Wi-Fi?", "esse 192.168.0.20 é a TV" | Lista os aparelhos, marca os que nunca tinham aparecido e guarda os nomes. |
+| "por que a internet caiu?" | Diz onde parou: Wi-Fi ou cabo, roteador, operadora ou DNS. |
+| "copia o texto desse erro" | Lê a tela e põe o texto na área de transferência. |
+| "estou em Sobral", "que distância até Recife?" | Localização pelo nome da cidade. A distância é em linha reta. |
+| "modela uma nave", "agora deixa ela azul" | Cria no Blender, conserta o próprio script se der erro e muda o último modelo sem apagar o anterior. |
+| "manda o boleto.pdf pro meu celular" | O arquivo aparece no painel do celular. Chaves e memória do JARVIS nunca vão. |
+| "tem e-mail novo?", "lê o segundo", "o que a escola mandou essa semana?" | Lê o Gmail sem abrir o navegador. Só lê: não envia, não apaga e não marca como lido. |
+| "o que você fez hoje?", "o que falhou?" | Lê o histórico, que também está em **🎛 → HISTÓRICO DE AÇÕES**. |
+
+O JARVIS só diz que uma luz acendeu depois de ler o estado dela de volta. Destrancar porta e abrir portão esperam o botão de confirmar, e rodar código escrito pela IA também.
+
+**E-mail:** precisa de uma *senha de app* do Google, que só existe com a verificação em duas etapas ligada. Crie em `myaccount.google.com/apppasswords` e cole em **⚙ → CONFIGURAÇÕES DO PLUGIN → E-MAIL**. Nunca use a senha da sua conta. No Windows ela fica cifrada, e você a cancela na mesma página quando quiser. O texto dos e-mails lidos vai para o Gemini: na cota gratuita, o Google pode usar esse conteúdo para melhorar os produtos dele.
+
+**Mini-Jarvis:** ao minimizar a janela, um núcleo pequeno fica no canto da tela. Arraste para mover, clique para abrir. Fica laranja quando há algo esperando sua resposta. Ele e os sons da interface se desligam em **🎛**.
+
+---
+
+## 🧪 Testes
+
+```bash
+python -m pip install pytest
+python -m pytest
+```
+
+Rodam numa cópia temporária do código, com mouse, teclado, som e rede de mentira: não leem sua memória nem suas chaves, e não mexem no computador.
+
+---
+
 ## ⚡ Início Rápido (Quick Start)
 
 ```bash
@@ -770,6 +811,7 @@ Mark LVI/
 │   ├── plugin_loader.py      # Plugin engine — discovery, validation, crash isolation
 │   ├── action_loader.py      # Bundled-action engine — the built-in twin of plugin_loader
 │   └── wake_word.py          # Local "Hey Jarvis" detector — own thread, offline, opt-in
+├── tests/                    # `python -m pytest` — runs on a temporary copy, never on your data
 └── config/
     ├── api_keys.json         # API key, name, voice, colour, toggles — created on first launch (git-ignored)
     └── certs/                # Self-signed TLS pair for the phone dashboard — generated locally (git-ignored)
@@ -794,8 +836,11 @@ Tudo permanece na sua máquina. Não há servidor do MARK, nenhuma telemetria e 
 | Chave da API do Gemini, credenciais de plugins e provedores | `config/api_keys.json`  | **Texto simples (Plaintext).** Qualquer pessoa com acesso à sua conta de usuário pode lê-lo. Trate-o como um arquivo de senhas. |
 | Certificado TLS do Dashboard + chave privada                | `config/certs/`         | Gerados localmente, autoassinados, nunca saem da máquina.                                                                       |
 | O que o assistente lembra sobre você                        | `memory/long_term.json` | Exclua o arquivo para fazê-lo esquecer tudo.                                                                                    |
+| O que ele fez no computador                                 | `memory/action_history.jsonl` | As últimas ações, sem senhas. Limpe em **🎛 → HISTÓRICO DE AÇÕES**.                                                        |
+| Rotinas, celulares pareados e chaves dos aparelhos Tuya     | `config/`               | `routines.json`, `phone_devices.json` e `tuya_devices.json`.                                                                    |
+| Aparelhos vistos na sua rede e localização fixada           | `config/`               | `network_devices.json` e `pc_location.json`.                                                                                    |
 
-Os três estão listados no `.gitignore`, então um fork ou um pull request não pode vazá-los por acidente. **Se você já fez commit do `config/api_keys.json` em algum lugar público, revogue essa chave** em [aistudio.google.com](https://aistudio.google.com/app/apikey) e gere uma nova — remover o arquivo em um commit posterior não o remove do histórico.
+Todos estão listados no `.gitignore`, então um fork ou um pull request não pode vazá-los por acidente. **Se você já fez commit do `config/api_keys.json` em algum lugar público, revogue essa chave** em [aistudio.google.com](https://aistudio.google.com/app/apikey) e gere uma nova — remover o arquivo em um commit posterior não o remove do histórico.
 
 Sua voz é transmitida (streamed) para a API Gemini Live do Google enquanto uma sessão está aberta; essa é a única coisa que sai do seu computador, e isso para quando você silencia o microfone ou fecha o app.
 
