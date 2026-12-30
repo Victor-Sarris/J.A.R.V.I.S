@@ -13,6 +13,8 @@ from pathlib import Path
 
 import psutil
 
+from core import gestures
+
 if platform.system() == "Windows":
     _WIN_HIDE: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
 else:
@@ -3290,6 +3292,71 @@ class HistoryOverlay(_HudOverlay):
         self._fill()
 
 
+class GestureGuideOverlay(_HudOverlay):
+    """O que cada gesto faz, e os botões de ligar. Abre pelo 🎛 ou pela voz."""
+
+    _OW, _OH = 520, 500
+
+    def __init__(self, on_start, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            GestureGuideOverlay {{
+                background: rgba(0, 6, 10, 246);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 3px;
+            }}
+        """)
+        self.setFixedSize(self._OW, self._OH)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(8)
+
+        def _text(text, size, colour, bold=False):
+            w = QLabel(text)
+            w.setWordWrap(True)
+            w.setFont(QFont(UI_FONT, size, QFont.Weight.Bold if bold else QFont.Weight.Normal))
+            w.setStyleSheet(f"color: {colour}; background: transparent;")
+            lay.addWidget(w)
+            return w
+
+        _text("✋  CONTROLE POR GESTOS", 12, C.PRI, True)
+
+        from plugins.gesture_control import GESTURES
+
+        rows = "".join(
+            f'<tr><td style="color:{C.PRI}; padding:3px 18px 3px 0;"><b>{sign}</b></td>'
+            f'<td style="color:{C.TEXT}; padding:3px 0;">{what}</td></tr>'
+            for sign, what in GESTURES)
+        _text(f"<table>{rows}</table>", 9, C.TEXT)
+        lay.addStretch(1)
+        _text("Fique a uns 60 cm da webcam, com luz no rosto. Mexer no mouse de verdade "
+              "sempre solta o controle. A imagem da câmera não sai do PC.", 8, C.TEXT_MED)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for text, practice in (("LIGAR", False), ("TREINAR SEM MEXER NO MOUSE", True),
+                               ("FECHAR", None)):
+            b = QPushButton(text)
+            b.setFixedHeight(32)
+            b.setFont(QFont(UI_FONT, 9, QFont.Weight.Bold if practice is False
+                            else QFont.Weight.Normal))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            main = practice is False
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.PRI_GHO if main else 'transparent'};
+                    color: {C.PRI if main else C.TEXT_MED}; padding: 0 12px;
+                    border: 1px solid {C.PRI if main else C.BORDER}; border-radius: 2px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+            if practice is None:
+                b.clicked.connect(self.hide)
+            else:
+                b.clicked.connect(lambda _=False, p=practice: (self.hide(), on_start(p)))
+            row.addWidget(b)
+        lay.addLayout(row)
+
+
 class _ScrollSafeCombo(QComboBox):
     """A dropdown that does not change when you scroll past it.
 
@@ -5134,6 +5201,7 @@ class MainWindow(QMainWindow):
     _reconfig_sig = pyqtSignal()  # trigger setup overlay from any thread
     _camera_sig = pyqtSignal(bytes)  # show camera frame preview (small overlay)
     _cam_stream_sig = pyqtSignal(bool)  # True=start live stream, False=stop
+    _gesture_sig = pyqtSignal(object)  # core.gestures state, from its reader thread
     _cam_frame_sig = pyqtSignal(bytes)  # live camera frame → HUD area
     _video_open_sig = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _wake_btns_sig = pyqtSignal()  # wake state resolved off-thread
@@ -5181,6 +5249,8 @@ class MainWindow(QMainWindow):
             None  # callable: () -> None — reopen audio streams
         )
         self._mini = None  # core.mini_hud.MiniHud, built the first time it is needed
+        self._gesture_hud = None  # core.gesture_hud.GestureHud, built on first use
+        self._gesture_was, self._gesture_panel = (False, False), True
         self._confirm_overlay = None  # live ConfirmBanner, if one is on screen
         self.get_plugins = None  # callable: () -> list[dict], set by JarvisLive
         self.get_plugin_settings = (
@@ -5432,6 +5502,9 @@ class MainWindow(QMainWindow):
         self._confirm_sig.connect(self._show_confirm_banner)
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
         self._cam_stream_sig.connect(self._on_cam_stream)
+        self._gesture_sig.connect(self._on_gesture)
+        self._gesture_tell = self._gesture_sig.emit
+        gestures.subscribe(self._gesture_tell)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._video_open_sig.connect(self._on_video_open)
@@ -5507,6 +5580,7 @@ class MainWindow(QMainWindow):
         t.start()
 
     def _cam_loop(self) -> None:
+        gestures.lend_camera()  # a webcam só abre para um de cada vez
         try:
             import cv2
 
@@ -5541,6 +5615,7 @@ class MainWindow(QMainWindow):
             print(f"[Camera] Stream error: {e}")
         finally:
             self._cam_stream_sig.emit(False)
+            gestures.take_back_camera()
 
     def stop_camera_stream(self) -> None:
         self._cam_stop.set()
@@ -6619,6 +6694,13 @@ class MainWindow(QMainWindow):
         self._sfx_btn.clicked.connect(self._toggle_sounds)
         self._refresh_extra_btns()
 
+        self._gesture_btn = _row(QPushButton())
+        self._gesture_btn.clicked.connect(self._toggle_gestures)
+        self._gesture_btn.setToolTip(
+            "Mover o mouse, clicar e rolar com a mão, pela webcam. Vem desligado."
+        )
+        self._refresh_gesture_btn()
+
         hist_btn = _row(QPushButton("🕘  HISTÓRICO DE AÇÕES"), self._BTN_DIM)
         hist_btn.clicked.connect(self._open_history)
 
@@ -7625,6 +7707,68 @@ class MainWindow(QMainWindow):
         self._centre_overlay(ov)
         self._history_overlay = ov  # keep a reference so it isn't GC'd
 
+    # ── Controle por gestos ──────────────────────────────────────────────────
+
+    def _refresh_gesture_btn(self):
+        on, starting = gestures.running(), gestures.state()["starting"]
+        colour, border = (C.PRI, C.BORDER_A) if on else (C.TEXT_DIM, C.BORDER)
+        self._gesture_btn.setText("✋  CONTROLE POR GESTOS: "
+                                  + ("ON" if on else "LIGANDO…" if starting else "OFF"))
+        self._gesture_btn.setStyleSheet(f"""
+            QPushButton {{ background: {C.PANEL2 if on else 'transparent'};
+                color: {colour}; border: 1px solid {border}; border-radius: 2px;
+                text-align: left; padding: 0 8px; }}
+            QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}""")
+
+    def _toggle_gestures(self):
+        """Ligado ou ligando, desliga. Desligado, abre o guia, que tem os botões de ligar."""
+        if gestures.running() or gestures.state()["starting"]:
+            threading.Thread(target=gestures.stop, daemon=True).start()
+        else:
+            self._open_gesture_guide()
+
+    def _open_gesture_guide(self):
+        ov = GestureGuideOverlay(self._start_gestures, parent=self.centralWidget())
+        self._centre_overlay(ov)
+        self._gesture_guide = ov  # keep a reference so it isn't GC'd
+
+    def _start_gestures(self, practice: bool):
+        def work():
+            from core import history, outcome
+
+            result = gestures.begin(practice)
+            history.record("gesture_control", {"action": "practice" if practice else "start"},
+                           result)
+            if "status=failed" in result:
+                self._log_sig.emit(f"SYS: Gestos: {outcome.reason(result) or result[:200]}.")
+            elif "status=started" in result:
+                self._log_sig.emit("SYS: Gestos ligados. Mostre a palma aberta, parada, para a webcam.")
+
+        self._log_sig.emit("SYS: Ligando a webcam para os gestos…")
+        threading.Thread(target=work, daemon=True, name="gestures-start").start()
+
+    def _on_gesture(self, state: dict) -> None:
+        """Slot — a cada quadro com mão, e quando liga ou desliga."""
+        events = state.get("events") or ()
+        if any(e[0] == "guide" for e in events):
+            self._open_gesture_guide()
+            return
+        now = (state["running"], state["starting"])
+        if now != self._gesture_was:
+            self._gesture_was = now
+            self._refresh_gesture_btn()
+            self._gesture_panel = gestures.settings().get("panel", True) is not False
+        if self._gesture_hud is None:
+            if not state["running"]:
+                return
+            from core.gesture_hud import GestureHud
+
+            self._gesture_hud = GestureHud(
+                lambda: (qcol(C.PRI), qcol(C.ACC), qcol(C.BG)), UI_FONT)
+        self._gesture_hud.update_state(state, self._gesture_panel)
+        if any(e[0] == "engaged" for e in events):
+            self._sound("yes")
+
     # ── Mini-JARVIS ──────────────────────────────────────────────────────────
 
     def changeEvent(self, event):
@@ -7671,6 +7815,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self._mini is not None:
             self._mini.hide()
+        # Antes de a janela deixar de existir: quem avisa é outra thread.
+        gestures.unsubscribe(self._gesture_tell)
+        if gestures.running():
+            gestures.stop()
         super().closeEvent(event)
 
     def _toggle_hud_style(self):

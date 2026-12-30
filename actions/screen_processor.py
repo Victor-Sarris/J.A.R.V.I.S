@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from core import gestures
 from core.lazyimport import LazyModule, installed
 
 # OpenCV is 224 ms and is only ever touched by the webcam path — see
@@ -159,21 +160,28 @@ def _capture_camera() -> tuple[bytes, str]:
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")
 
-    index   = _get_camera_index()
-    backend = _cv2_backend()
-    cap     = cv2.VideoCapture(index, backend)
+    # O controle por gestos usa a mesma webcam. A imagem ao vivo, que o main abre em
+    # seguida, é quem a devolve; se a foto falhar, não há em seguida.
+    gestures.lend_camera()
+    try:
+        index   = _get_camera_index()
+        backend = _cv2_backend()
+        cap     = cv2.VideoCapture(index, backend)
 
-    if not cap.isOpened():
-        raise RuntimeError(f"Camera index {index} could not be opened.")
+        if not cap.isOpened():
+            raise RuntimeError(f"Camera index {index} could not be opened.")
 
-    for _ in range(10):
-        cap.read()
+        for _ in range(10):
+            cap.read()
 
-    ret, frame = cap.read()
-    cap.release()
+        ret, frame = cap.read()
+        cap.release()
 
-    if not ret or frame is None:
-        raise RuntimeError("Camera returned no frame.")
+        if not ret or frame is None:
+            raise RuntimeError("Camera returned no frame.")
+    except Exception:
+        gestures.take_back_camera()
+        raise
 
     if _PIL:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

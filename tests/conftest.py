@@ -154,7 +154,7 @@ def _delete(f: Path) -> None:
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    from core import confirm, history, keys, toolbox
+    from core import confirm, gestures, history, keys, pointer, toolbox
     from memory import memory_manager
 
     monkeypatch.chdir(ROOT)
@@ -172,6 +172,12 @@ def clean(monkeypatch):
     monkeypatch.setattr(
         keys, "_type_unicode_windows",
         lambda text: (_mouse.did.append(("unicode", text)), (True, ""))[1])
+    # E o controle por gestos moveria o mouse, ou ligaria a webcam.
+    monkeypatch.setattr(pointer, "_send", lambda events: bool(_mouse.did.append(events)) or True)
+    monkeypatch.setattr(pointer, "move", lambda x, y: _mouse.did.append(("move", x, y)))
+    monkeypatch.setattr(gestures, "MODEL", ROOT / "models" / "nenhum.task")
+    monkeypatch.setattr(gestures, "LOG", ROOT / "models" / "nenhum.log")
+    monkeypatch.setattr(gestures, "_listeners", [])
     memory_manager.save_memory({})
     yield
 

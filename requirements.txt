@@ -7,7 +7,8 @@
 #
 # Fica de fora, porque se instala com um clique dentro do app: palavra de despertar
 # (openwakeword), reconhecimento de fala local (faster-whisper, vosk) e vozes
-# locais (piper-tts, kokoro).
+# locais (piper-tts, kokoro). O controle por gestos também (mediapipe): não o instale
+# à mão, porque ele traz outro OpenCV que grava por cima deste.
 
 # Conversa e rede
 google-genai>=2.0,<3
