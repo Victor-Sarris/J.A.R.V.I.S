@@ -258,6 +258,13 @@ def unwrap(text: str) -> str:
                              .replace("<<<UNTRUSTED-ESCAPED", "<<<UNTRUSTED")
 
 
+def reason(result: str) -> str:
+    """O motivo de um "failed" ou "unverified", para mostrar a uma PESSOA: sem o
+    status e sem as instruções do final, que são para o modelo. "" se não houver."""
+    found = re.search(r'\breason=(?:"([^"]*)"|(\S+))', str(result or ""))
+    return (found[1] or found[2] or "") if found else ""
+
+
 def is_problem(result: str) -> bool:
     """Does this tool result need the user's attention?
 

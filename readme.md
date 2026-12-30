@@ -660,6 +660,33 @@ O JARVIS só diz que uma luz acendeu depois de ler o estado dela de volta. Destr
 
 ---
 
+## ✋ Controle por gestos (opcional)
+
+Mover o mouse, clicar e rolar só com a mão, pela webcam. Vem desligado. Ligue em **🎛 → CONTROLE POR GESTOS** ou diga "ativa o controle por gestos". Na primeira vez ele pede para baixar o rastreador de mãos do Google (uns 45 MB).
+
+| Sinal | O que faz |
+| --- | --- |
+| Palma aberta, parada | Assume o controle |
+| Mover a mão | Move o cursor |
+| Polegar + indicador | Clica. Duas vezes, duplo clique. Segurando, arrasta |
+| Polegar + médio | Botão direito |
+| Dois dedos, subir ou descer | Rola a página. Mais longe, mais rápido |
+| Duas palmas, afastar ou juntar | Zoom |
+| Três dedos para cima, baixo ou lado | Janelas abertas, área de trabalho ou janela anterior |
+| Hang loose, subir ou descer | Volume |
+| Joinha | Toca ou pausa |
+| Chifrinho, segurando | Roda a rotina escolhida em **⚙ → CONFIGURAÇÕES DO PLUGIN → GESTOS** |
+| Punho fechado | Solta o controle |
+
+- **Para treinar** sem mexer no mouse, use o botão *TREINAR* ou diga "quero treinar os gestos".
+- **O mouse de verdade sempre manda:** encostou nele, os gestos soltam.
+- **Privacidade:** a imagem é analisada no próprio PC. Ela não é enviada nem gravada.
+- **Consumo:** desligado, nenhum. Ligado, é um processo separado, que olha 10 vezes por segundo até ver uma mão.
+- **Limite do Windows:** gestos não clicam em programas abertos como administrador, a não ser que o JARVIS também esteja.
+- **Se não ligar,** o motivo aparece no registro de atividades, e o passo onde parou fica em `models/gestos.log`.
+
+---
+
 ## 🧪 Testes
 
 ```bash

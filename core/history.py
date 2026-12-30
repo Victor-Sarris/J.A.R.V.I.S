@@ -55,6 +55,7 @@ _LABELS = {
     "routines": "Rotina",
     "smart_home": "Casa",
     "focus_mode": "Modo foco",
+    "gesture_control": "Controle por gestos",
     "network_info": "Estado da rede",
     "network_scanner": "Aparelhos na rede",
     "pc_location": "Localização",

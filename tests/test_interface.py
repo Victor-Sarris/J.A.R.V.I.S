@@ -133,3 +133,48 @@ def test_nucleo_desenha_rapido(app):
         core.paint(p, 350, 350, 300, cyan, orange, dark, 0.5, True, False, "SPEAKING")
         p.end()
     assert (time.perf_counter() - began) / 40 < 0.030
+
+
+def test_gestos_abre_o_guia_e_liga_pelo_botao(ui, monkeypatch):
+    from core import gestures
+
+    asked = []
+    monkeypatch.setattr(gestures, "begin", lambda practice: asked.append(practice) or "status=done")
+    win = ui._win
+    assert win._gesture_btn.text().endswith("OFF")
+    win._gesture_btn.click()
+    guide = win._gesture_guide
+    assert guide.isVisible()
+    from PyQt6.QtWidgets import QPushButton
+
+    next(b for b in guide.findChildren(QPushButton) if b.text().startswith("TREINAR")).click()
+    QTest.qWait(100)
+    assert asked == [True] and not guide.isVisible()
+    monkeypatch.setitem(gestures._state, "running", True)
+    gestures._tell({"mode": "move", "on": True, "hand": None, "events": [["engaged"]]})
+    QTest.qWait(50)
+    assert win._gesture_btn.text().endswith("ON") and ui.played[-1] == "yes"
+    gestures._tell({"running": False, "on": False, "events": []})
+    QTest.qWait(50)
+    assert win._gesture_btn.text().endswith("OFF") and not win._gesture_hud.reticle.isVisible()
+
+
+def test_gestos_mostra_que_esta_ligando_e_por_que_nao_ligou(ui, monkeypatch):
+    from core import gestures
+    from core.outcome import failed
+
+    win, stopped = ui._win, []
+    monkeypatch.setitem(gestures._state, "starting", True)
+    gestures._tell({})
+    QTest.qWait(50)
+    assert win._gesture_btn.text().endswith("LIGANDO…")
+    monkeypatch.setattr(gestures, "stop", lambda: stopped.append(1))
+    win._gesture_btn.click()  # desiste, em vez de ligar outra vez
+    QTest.qWait(50)
+    assert stopped == [1]
+    lines = []
+    win._log_sig.connect(lines.append)
+    monkeypatch.setattr(gestures, "begin", lambda practice: failed("gesture_control", "a webcam sumiu"))
+    win._start_gestures(True)
+    QTest.qWait(100)
+    assert lines[-1] == "SYS: Gestos: a webcam sumiu."

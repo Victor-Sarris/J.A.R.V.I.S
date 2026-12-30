@@ -65,4 +65,5 @@ logs/
 downloads/
 screenshots/
 output/
+models/
 config/api_keys.json
